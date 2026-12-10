@@ -16,7 +16,7 @@ from pathlib import Path
 import uvicorn
 
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok",
-         "pexels": "Pexels", "pixabay": "Pixabay"}
+         "pexels": "Pexels", "pixabay": "Pixabay", "drive": "rclone"}
 KEY_SERVICES = ("pexels", "pixabay")
 ACCOUNT_HELP = "nome da conta, igual ao usado em `contas:` no YAML do canal"
 
@@ -153,15 +153,15 @@ def _cmd_run(args) -> int:
 # ---- auth -----------------------------------------------------------------------------------------
 
 
-def _secret(prompt: str) -> str:
-    """Lê um token ou uma chave sem mostrar na tela."""
+def _secret(prompt: str, *, strip: bool = True) -> str:
+    """Lê um token, uma chave ou uma senha sem mostrar na tela; `strip=False` guarda os espaços das pontas."""
     try:
-        value = getpass.getpass(prompt).strip()
+        value = getpass.getpass(prompt)
     except EOFError:
         value = ""
-    if not value:
+    if not value.strip():
         raise ValueError("nada foi colado")
-    return value
+    return value.strip() if strip else value
 
 
 def _auth_youtube(args) -> str:
@@ -210,8 +210,17 @@ def _auth_key(args) -> str:
     return msg
 
 
+def _auth_drive(args) -> str:
+    from canaldark.drive import save_rclone_password
+
+    # como foi digitada no `rclone config`: o rclone não tira os espaços das pontas
+    save_rclone_password(_secret("Senha da configuração do rclone (não aparece na tela): ", strip=False))
+    return ("Senha do rclone guardada no chaveiro do sistema: a plataforma a passa só a cada rclone que roda, e o "
+            "rclone.conf criptografado abre sem pedir nada. Vale já na próxima chamada ao Drive.")
+
+
 AUTH = {"youtube": _auth_youtube, "instagram": _auth_instagram, "facebook": _auth_facebook, "tiktok": _auth_tiktok,
-        "pexels": _auth_key, "pixabay": _auth_key}
+        "pexels": _auth_key, "pixabay": _auth_key, "drive": _auth_drive}
 
 
 def _cmd_auth(args) -> int:
@@ -227,7 +236,12 @@ def _cmd_auth(args) -> int:
         print(AUTH[args.plataforma](args))
     except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError, GoogleAuthError,
             OAuth2Error) as e:  # os dois últimos: do login do Google, quando escapam do youtube.authorize
-        what = f"guardar a chave do {name}" if args.plataforma in KEY_SERVICES else f"conectar o {name} ({args.conta})"
+        if args.plataforma == "drive":
+            what = "guardar a senha do rclone"
+        elif args.plataforma in KEY_SERVICES:
+            what = f"guardar a chave do {name}"
+        else:
+            what = f"conectar o {name} ({args.conta})"
         return _error(f"não consegui {what}: {e}")
     return 0
 
@@ -322,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(handler=_cmd_run)
 
     auth = _command(sub, "auth", "conecta uma conta do YouTube, Instagram, Facebook ou TikTok, ou guarda a chave do "
-                                 "Pexels ou do Pixabay")
+                                 "Pexels ou do Pixabay ou a senha do rclone")
     nets = auth.add_subparsers(dest="plataforma", required=True, title="redes e chaves")
     yt = _command(nets, "youtube", "abre o navegador para autorizar o envio de vídeos ao YouTube")
     yt.add_argument("conta", help=ACCOUNT_HELP)
@@ -348,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     for service in KEY_SERVICES:
         _command(nets, service, f"guarda a chave da API do {NAMES[service]} no chaveiro do sistema "
                                 "(pedida sem aparecer na tela)")
+    _command(nets, "drive", "guarda no chaveiro do sistema a senha do rclone.conf criptografado (pedida sem aparecer "
+                            "na tela); a plataforma a passa só a cada rclone que roda")
     auth.set_defaults(handler=_cmd_auth)
 
     svc = _command(sub, "servico", "liga a plataforma junto com o Mac (LaunchAgent do macOS)")

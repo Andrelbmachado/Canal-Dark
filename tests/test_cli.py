@@ -2,6 +2,7 @@
 import asyncio
 import fcntl
 import getpass
+import os
 import shutil
 import socket
 import sys
@@ -304,6 +305,25 @@ def test_auth_key_rejects_empty_input(monkeypatch, capsys, vault):
     monkeypatch.setattr(getpass, "getpass", lambda prompt="": "   ")
     assert cli.main(["auth", "pexels"]) == 1
     assert capsys.readouterr().err and vault == {}
+
+
+def test_auth_drive_keeps_the_rclone_password_in_the_keyring(monkeypatch, capsys, vault):
+    # o rclone.conf criptografado com uma senha: ela fica só no chaveiro, e cada rclone a recebe no próprio ambiente
+    prompts = []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": prompts.append(prompt) or " senha com espaço ")
+    assert cli.main(["auth", "drive"]) == 0
+    assert prompts == ["Senha da configuração do rclone (não aparece na tela): "]
+    assert vault == {("canaldark", "rclone:senha"): " senha com espaço "}  # como foi digitada no `rclone config`
+    out = capsys.readouterr()
+    assert "senha com espaço" not in out.out + out.err and "chaveiro" in out.out
+    assert "RCLONE_CONFIG_PASS" not in os.environ
+
+
+def test_auth_drive_with_nothing_pasted_keeps_nothing(monkeypatch, capsys, vault):
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "   ")
+    assert cli.main(["auth", "drive"]) == 1
+    assert "erro: não consegui guardar a senha do rclone: nada foi colado" in capsys.readouterr().err
+    assert vault == {}
 
 
 def test_auth_tiktok_uses_the_callback_port(monkeypatch, capsys):

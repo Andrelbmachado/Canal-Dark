@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+import keyring
+
 from .models import DriveConfig
+from .publish.base import SERVICE
 
 # ---- Protocolo (Task 1, congelado) -----------------------------------------
 
@@ -62,8 +65,11 @@ def pasta(canal: str, sub: str, *extra: str) -> str:
 
 # ---- Implementações (Task 3) ------------------------------------------------
 
-Runner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]  # argv → (código de saída, stdout, stderr)
+# argv → (código de saída, stdout, stderr); com a senha do rclone.conf no chaveiro, a chamada leva também env=, o
+# ambiente do processo do rclone
+Runner = Callable[..., Awaitable[tuple[int, str, str]]]
 RCLONE_MISSING = "rclone não encontrado: instale com `brew install rclone` e rode `rclone config`"
+RCLONE_PASSWORD_KEY = "rclone:senha"  # canaldark / rclone:senha: a senha do rclone.conf, do `canaldark auth drive`
 RCLONE_NOT_FOUND = (3, 4)  # códigos de saída do rclone para pasta ou arquivo inexistente
 # Em toda chamada: nunca pede senha no terminal (com o rclone.conf criptografado e sem a senha no ambiente, falha na
 # hora em vez de travar) e não repete sozinho, porque as novas tentativas do _rclone já multiplicariam as dele.
@@ -162,11 +168,24 @@ class PastaDrive:
         return DriveUsage(await asyncio.to_thread(_tree_size, self.root), None)  # uma pasta não tem cota
 
 
-async def run_process(argv: list[str]) -> tuple[int, str, str]:
+def rclone_password() -> str:
+    """A senha do rclone.conf criptografado, guardada pelo `canaldark auth drive`; "" se não há (ou sem chaveiro)."""
+    try:
+        return keyring.get_password(SERVICE, RCLONE_PASSWORD_KEY) or ""
+    except Exception:  # sem chaveiro, ou chaveiro trancado: o rclone roda sem a senha, como antes
+        return ""
+
+
+def save_rclone_password(password: str) -> None:
+    keyring.set_password(SERVICE, RCLONE_PASSWORD_KEY, password)
+
+
+async def run_process(argv: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
     """Runner padrão do rclone: roda o comando e devolve (código de saída, stdout, stderr).
 
-    O stdin vem fechado: um pedido de senha no terminal travaria a chamada sem ninguém para ver."""
-    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
+    O stdin vem fechado: um pedido de senha no terminal travaria a chamada sem ninguém para ver. `env` é o ambiente
+    do processo (None: o da plataforma)."""
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL, env=env,
                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await proc.communicate()
@@ -200,9 +219,14 @@ class RcloneDrive:
         processo morre e a tentativa conta como falha."""
         limit = TRANSFER_TIMEOUT if transfer else CALL_TIMEOUT
         attempts = max(1, len(self.delays))
+        argv = ["rclone", *args, *RCLONE_FLAGS]
+        # Com o rclone.conf criptografado, a senha vai do chaveiro só para o ambiente deste processo do rclone: nem o
+        # os.environ da plataforma nem a linha de comando (que o `ps` mostra) a recebem. Sem ela, nada muda.
+        password = await asyncio.to_thread(rclone_password)
+        extra = {"env": {**os.environ, "RCLONE_CONFIG_PASS": password}} if password else {}
         for attempt in range(attempts):
             try:
-                code, out, err = await asyncio.wait_for(self.runner(["rclone", *args, *RCLONE_FLAGS]), limit)
+                code, out, err = await asyncio.wait_for(self.runner(argv, **extra), limit)
                 why = f"código {code}"
             except FileNotFoundError:
                 raise DriveError(RCLONE_MISSING) from None

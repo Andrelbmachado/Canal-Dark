@@ -1,10 +1,14 @@
 """Testes das implementações do Drive: pasta local, rclone (com runner falso, sem rede) e make_drive."""
 import asyncio
+import logging
 import os
 import sys
 import time
 
+import keyring
 import pytest
+from keyring.backend import KeyringBackend
+from keyring.errors import NoKeyringError
 
 from canaldark import drive as drive_mod
 from canaldark.drive import Drive, DriveError, DriveUsage, PastaDrive, RcloneDrive, make_drive, run_process
@@ -12,6 +16,40 @@ from canaldark.models import DriveConfig
 
 # Em toda chamada: nunca pedir senha no terminal, e só as nossas novas tentativas (as do rclone multiplicariam)
 FLAGS = ["--ask-password=false", "--retries", "1"]
+PASSWORD = "s3nha do rclone.conf"
+
+
+class MemoryKeyring(KeyringBackend):
+    priority = 1
+
+    def __init__(self):
+        super().__init__()
+        self.data: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service, username):
+        return self.data.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.data[(service, username)] = password
+
+    def delete_password(self, service, username):
+        self.data.pop((service, username), None)
+
+
+class BrokenKeyring(MemoryKeyring):
+    def get_password(self, service, username):
+        raise NoKeyringError("sem chaveiro")
+
+
+@pytest.fixture(autouse=True)
+def vault(monkeypatch):
+    """Chaveiro em memória, vazio, e nenhuma senha do rclone herdada do terminal: nada toca o chaveiro de verdade."""
+    monkeypatch.delenv("RCLONE_CONFIG_PASS", raising=False)
+    previous = keyring.get_keyring()
+    memory = MemoryKeyring()
+    keyring.set_keyring(memory)
+    yield memory.data
+    keyring.set_keyring(previous)
 
 
 class FakeRunner:
@@ -241,6 +279,63 @@ async def test_rclone_that_hangs_is_killed_at_the_limit(tmp_path, monkeypatch):
         await asyncio.wait_for(rclone(runner, delays=(0,)).apagar("a/1.mp4"), 10)
     with pytest.raises(ProcessLookupError):  # nenhum rclone fica para trás mexendo no Drive
         os.kill(int(pid_file.read_text()), 0)
+
+
+class EnvRunner(FakeRunner):
+    """Runner falso que também grava o ambiente que cada chamada daria ao processo do rclone."""
+
+    def __init__(self, *results):
+        super().__init__(*results)
+        self.envs: list[dict | None] = []
+
+    async def __call__(self, argv, env=None):
+        self.envs.append(env)
+        return await super().__call__(argv)
+
+
+async def test_rclone_gets_the_stored_password_only_in_its_own_environment(vault, caplog):
+    # com o rclone.conf criptografado, a senha vai do chaveiro para o ambiente de cada processo do rclone, e só dele
+    caplog.set_level(logging.DEBUG)
+    vault[("canaldark", "rclone:senha")] = PASSWORD
+    run = EnvRunner((1, "", "boom"), (0, '{"total": 100, "free": 40}', ""))
+    d = rclone(run, delays=(0, 0))
+    assert await d.uso() == DriveUsage(60, 100)
+    assert len(run.envs) == 2
+    for env, argv in zip(run.envs, run.calls):
+        assert env["RCLONE_CONFIG_PASS"] == PASSWORD
+        assert env["PATH"] == os.environ["PATH"]  # o resto do ambiente continua o da plataforma
+        assert PASSWORD not in " ".join(argv)  # nem na linha de comando, que o `ps` mostra
+    assert "RCLONE_CONFIG_PASS" not in os.environ  # o ambiente da própria plataforma não ganha a senha
+    with pytest.raises(DriveError) as failed:
+        await rclone(EnvRunner((1, "", "Couldn't decrypt configuration")), delays=(0,)).uso()
+    assert PASSWORD not in str(failed.value) and PASSWORD not in caplog.text  # e nada a registra
+
+
+async def test_rclone_without_a_stored_password_runs_as_before(vault):
+    run = FakeRunner((0, '{"total": 100, "free": 40}', ""))  # o runner de sempre, que só recebe o argv
+    assert await rclone(run).uso() == DriveUsage(60, 100)
+    assert run.calls == [["rclone", "about", "gdrive:", "--json", *FLAGS]]
+    keyring.set_keyring(BrokenKeyring())  # sem chaveiro (ou com ele trancado): também como antes, sem a senha
+    assert await rclone(run).uso() == DriveUsage(60, 100)
+
+
+async def test_real_rclone_process_receives_the_password(tmp_path, monkeypatch, vault):
+    # o runner padrão, rodando um "rclone" de mentira que anota o RCLONE_CONFIG_PASS que recebeu
+    bin_dir, seen = tmp_path / "bin", tmp_path / "visto.txt"
+    bin_dir.mkdir()
+    fake = bin_dir / "rclone"
+    fake.write_text(f"#!{sys.executable}\nimport os, pathlib\n"
+                    f"pathlib.Path({str(seen)!r}).write_text(os.environ.get('RCLONE_CONFIG_PASS', '(nenhuma)'))\n"
+                    "print('{\"total\": 100, \"free\": 40}')\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    d = RcloneDrive("gdrive:", "CanalDark")
+    assert await d.uso() == DriveUsage(60, 100)
+    assert seen.read_text() == "(nenhuma)"  # sem a senha no chaveiro, nada muda
+    vault[("canaldark", "rclone:senha")] = PASSWORD
+    assert await d.uso() == DriveUsage(60, 100)
+    assert seen.read_text() == PASSWORD
+    assert "RCLONE_CONFIG_PASS" not in os.environ
 
 
 def test_rclone_remote_needs_the_colon():
