@@ -179,7 +179,9 @@ async def test_api_errors_map_to_auth_and_retry(video, status, code, exc):
     seen = []
     with pytest.raises(exc):
         await _upload(router(seen, iter([]), init_response=api_error(status, code)), video, modo="rascunho")
-    assert [r.method for r in seen] == ["POST"]  # nada foi enviado
+    assert "PUT" not in [r.method for r in seen]  # nada foi enviado
+    # um token recusado é renovado uma vez e o pedido repetido; só então a conta é dada como vencida
+    assert len(seen) == (3 if code == "access_token_invalid" else 1)
 
 
 async def test_other_api_error_is_a_plain_failure(video):
@@ -222,6 +224,43 @@ async def test_upload_refreshes_token_before_init(video):
     assert str(refresh.url) == f"{API}/oauth/token/" and init.headers["Authorization"] == "Bearer ACT2"
 
 
+async def test_token_with_less_than_30_min_left_is_renewed_before_the_upload(video):
+    # só a espera do status pode levar 10 min: o token precisa durar o envio inteiro
+    save_secret("tiktok", "teste", secret(expires_at=time.time() + 20 * 60))
+    seen = []
+    await _upload(router(seen, iter(["SEND_TO_USER_INBOX"])), video, modo="rascunho")
+    refresh, init, *_ = seen
+    assert str(refresh.url) == f"{API}/oauth/token/" and init.headers["Authorization"] == "Bearer ACT2"
+
+
+def refused_once(handler, seen: list, url: str):
+    """Recusa o primeiro pedido a `url` com access_token_invalid (o token venceu no meio do envio)."""
+    refused = []
+
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == url and not refused:
+            refused.append(request)
+            seen.append(request)
+            return api_error(401, "access_token_invalid")
+        return handler(request)
+    return wrapped
+
+
+@pytest.mark.parametrize("path", ["/post/publish/inbox/video/init/", "/post/publish/status/fetch/"])
+async def test_token_refused_during_the_upload_is_renewed_once_and_the_call_repeated(video, path):
+    seen = []
+    res = await _upload(refused_once(router(seen, iter(["SEND_TO_USER_INBOX"])), seen, f"{API}{path}"), video,
+                        modo="rascunho")
+    assert res.status == "rascunho"
+    urls = [str(r.url) for r in seen]
+    assert urls.count(f"{API}/oauth/token/") == 1
+    i = urls.index(f"{API}/oauth/token/")
+    assert urls[i - 1] == urls[i + 1] == f"{API}{path}"  # o pedido recusado, a renovação e o mesmo pedido de novo
+    assert (seen[i - 1].headers["Authorization"], seen[i + 1].headers["Authorization"]) == ("Bearer ACT", "Bearer ACT2")
+    assert all(r.headers["Authorization"] == "Bearer ACT2" for r in seen[i + 1:] if r.method == "POST")
+    assert load_secret("tiktok", "teste")["access_token"] == "ACT2"
+
+
 async def test_refresh_expired_token(vault):
     seen = []
 
@@ -246,7 +285,7 @@ async def test_valid_token_is_not_refreshed(vault):
     def handler(request):
         raise AssertionError("não devia chamar a rede")
 
-    current = secret(expires_at=time.time() + 600)
+    current = secret(expires_at=time.time() + 3600)  # mais de 30 min: o envio inteiro cabe no token atual
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         assert await tt.refresh_if_needed(current, "teste", client) == current
     assert vault == {}

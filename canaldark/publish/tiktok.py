@@ -19,7 +19,7 @@ SCOPES = "user.info.basic,video.upload,video.publish"
 TIKTOK_DAILY_CAP = 15  # conservative: TikTok does not publish its real caps
 CHUNK = 10 * 1024**2
 MAX_SINGLE = 64 * 1024**2
-REFRESH_MARGIN = 300  # refresh the access token when it expires in less than 5 min
+REFRESH_MARGIN = 1800  # refresh the access token when less than 30 min remain: one upload can poll for 10 min
 POLL_EVERY = 5
 POLL_TIMEOUT = 600
 AUTH_TIMEOUT = 300
@@ -134,9 +134,10 @@ def authorize(account: str, client_key: str, client_secret: str, *, port: int = 
     return data.get("open_id", "")
 
 
-async def refresh_if_needed(secret: dict, account: str, client: httpx.AsyncClient) -> dict:
-    """Trades the refresh token for a new access token when the current one expires in less than 5 min."""
-    if secret.get("expires_at", 0) - time.time() >= REFRESH_MARGIN:
+async def refresh_if_needed(secret: dict, account: str, client: httpx.AsyncClient, *, force: bool = False) -> dict:
+    """Trades the refresh token for a new access token when the current one expires in less than 30 min, or
+    whenever `force` is set (TikTok refused the current one)."""
+    if not force and secret.get("expires_at", 0) - time.time() >= REFRESH_MARGIN:
         return secret
     r = await client.post(f"{API}/oauth/token/", data={
         "client_key": secret["client_key"], "client_secret": secret["client_secret"],
@@ -150,6 +151,11 @@ async def refresh_if_needed(secret: dict, account: str, client: httpx.AsyncClien
     new = _token_secret(data, secret["client_key"], secret["client_secret"], secret)
     save_secret("tiktok", account, new)
     return new
+
+
+def _error_code(r: httpx.Response) -> str:
+    err = _json(r).get("error")
+    return (err.get("code") or "") if isinstance(err, dict) else ""
 
 
 def _data(r: httpx.Response, account: str) -> dict:
@@ -167,6 +173,25 @@ def _data(r: httpx.Response, account: str) -> dict:
     raise RuntimeError(f"TikTok respondeu {r.status_code} ({code or 'sem código'}): {msg}")
 
 
+class _Token:
+    """The access token of one upload: a call refused with access_token_invalid renews it once and is sent again."""
+
+    def __init__(self, account: str, client: httpx.AsyncClient, secret: dict):
+        self.account, self.client, self.secret, self.renewed = account, client, secret, False
+
+    def headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.secret['access_token']}",
+                "Content-Type": "application/json; charset=UTF-8"}
+
+    async def post(self, url: str, payload: dict | None = None) -> dict:
+        r = await self.client.post(url, headers=self.headers(), json=payload)
+        if not self.renewed and _error_code(r) == "access_token_invalid":
+            self.renewed = True  # once: a token refused again right after the renewal means the account expired
+            self.secret = await refresh_if_needed(self.secret, self.account, self.client, force=True)
+            r = await self.client.post(url, headers=self.headers(), json=payload)
+        return _data(r, self.account)
+
+
 class TikTokUploader:
     """`rascunho` sends the video to the creator's TikTok inbox; `publicar` posts it directly (audited apps)."""
 
@@ -179,31 +204,28 @@ class TikTokUploader:
     async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False) -> PublishResult:
         client = self.client or httpx.AsyncClient(timeout=120)
         try:
-            secret = await refresh_if_needed(load_secret("tiktok", self.account), self.account, client)
-            headers = {"Authorization": f"Bearer {secret['access_token']}",
-                       "Content-Type": "application/json; charset=UTF-8"}
+            token = _Token(self.account, client,
+                           await refresh_if_needed(load_secret("tiktok", self.account), self.account, client))
             size = video.stat().st_size
             chunk, total = chunk_plan(size)
             source = {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": total}
             username = ""
             if self.modo == "publicar":
-                info = _data(await client.post(f"{API}/post/publish/creator_info/query/", headers=headers),
-                             self.account)
+                info = await token.post(f"{API}/post/publish/creator_info/query/")
                 options = info.get("privacy_level_options") or []
                 if not options:
                     raise RuntimeError("o TikTok não informou os níveis de privacidade da conta")
                 privacy = "PUBLIC_TO_EVERYONE" if "PUBLIC_TO_EVERYONE" in options else options[0]
                 username = info.get("creator_username") or ""
                 post_info = {"title": description[:2200], "privacy_level": privacy, "brand_content_toggle": False}
-                init = _data(await client.post(f"{API}/post/publish/video/init/", headers=headers,
-                                               json={"post_info": post_info, "source_info": source}), self.account)
+                init = await token.post(f"{API}/post/publish/video/init/",
+                                        {"post_info": post_info, "source_info": source})
             else:
-                init = _data(await client.post(f"{API}/post/publish/inbox/video/init/", headers=headers,
-                                               json={"source_info": source}), self.account)
+                init = await token.post(f"{API}/post/publish/inbox/video/init/", {"source_info": source})
             publish_id = init["publish_id"]
             await on_progress(5)
             await self._send(client, init["upload_url"], video, size, chunk, total, on_progress)
-            final = await self._wait(client, headers, publish_id)
+            final = await self._wait(token, publish_id)
             await on_progress(100)
         finally:
             if self.client is None:
@@ -224,11 +246,10 @@ class TikTokUploader:
                                        f"{r.text[:200]}")
                 await on_progress(5 + 75 * (i + 1) / total)
 
-    async def _wait(self, client, headers: dict, publish_id: str) -> str:
+    async def _wait(self, token: _Token, publish_id: str) -> str:
         deadline = time.monotonic() + POLL_TIMEOUT
         while True:
-            st = _data(await client.post(f"{API}/post/publish/status/fetch/", headers=headers,
-                                         json={"publish_id": publish_id}), self.account)
+            st = await token.post(f"{API}/post/publish/status/fetch/", {"publish_id": publish_id})
             status = st.get("status")
             if status in DONE:
                 return status
