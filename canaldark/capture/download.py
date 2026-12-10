@@ -47,6 +47,9 @@ class DownloadResult:
 def _options(out_dir: Path, name: str, hook, cookies_browser: str | None) -> dict:
     opts = {
         "format": FORMAT,
+        # A ordem padrão do yt-dlp ("hdr:12") prefere HDR10/HLG ao SDR de mesmo tamanho, e a edição não faz tone
+        # mapping: o final sairia em 8 bits marcado como HDR, com as faixas brancas estouradas.
+        "format_sort": ["hdr:sdr"],
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / f"{name.replace('%', '%%')}.%(ext)s"),
         "writethumbnail": True,  # sem writeinfojson: o info.json é o registro do crédito, gravado por download()

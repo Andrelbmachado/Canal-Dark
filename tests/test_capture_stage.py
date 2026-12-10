@@ -348,6 +348,24 @@ def test_format_picks_full_hd_in_any_orientation(sizes, expected):
     assert chosen["format_id"] == f"{expected}+audio"
 
 
+def test_format_prefers_sdr_over_hdr(tmp_path):
+    """A ordem padrão do yt-dlp ("hdr:12") põe o HDR10 e o HLG na frente do SDR de mesmo tamanho, e a edição não faz
+    tone mapping: a captação pede a versão SDR. Roda a seleção real do yt-dlp com as opções da captação."""
+    def video(format_id, dynamic_range, vcodec):
+        return {"format_id": format_id, "width": 1080, "height": 1920, "fps": 30, "vcodec": vcodec, "acodec": "none",
+                "ext": "mp4", "dynamic_range": dynamic_range, "url": f"https://x/{format_id}"}
+
+    audio = {"format_id": "aud", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "url": "https://x/a"}
+    opts = {**dl._options(tmp_path, "7", lambda d: None, None), "postprocessors": []}
+    assert opts["format_sort"] == ["hdr:sdr"]
+    info = {"id": "x", "title": "t", "extractor": "fake", "extractor_key": "Fake", "webpage_url": "https://x/v",
+            "formats": [audio, video("sdr", "SDR", "avc1.640028"), video("hdr", "HDR10", "vp09.02.51.10"),
+                        video("hlg", "HLG", "vp09.02.51.10")]}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        chosen = ydl.process_ie_result(info, download=False)
+    assert chosen["format_id"] == "sdr+aud"
+
+
 async def test_download_retries_then_raises(tmp_path, monkeypatch, no_wait):
     calls = []
     monkeypatch.setattr(dl.yt_dlp, "YoutubeDL",
