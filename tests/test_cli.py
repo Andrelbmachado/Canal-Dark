@@ -13,6 +13,7 @@ import pytest
 from keyring.backend import KeyringBackend
 
 from canaldark import cli, service
+from canaldark.capture import stage as capture_stage
 from canaldark.db import get_video, insert_video, open_db
 from canaldark.models import State
 from canaldark.pipeline import load_keys
@@ -48,6 +49,15 @@ class MemoryKeyring(KeyringBackend):
 
     def delete_password(self, service, username):
         self.data.pop((service, username), None)
+
+
+@pytest.fixture(autouse=True)
+def no_trends(monkeypatch):
+    """O `run` liga a captação de verdade, que busca os termos em alta a cada ciclo: aqui, sem sair para a rede."""
+    async def trending_terms(client, geo="BR", **kwargs):
+        return []
+
+    monkeypatch.setattr(capture_stage, "trending_terms", trending_terms)
 
 
 @pytest.fixture(autouse=True)
@@ -154,6 +164,24 @@ def test_run_without_ffmpeg_exits_1(tmp_path, fake_web, monkeypatch, capsys):
     assert cli.main(["run", "--raiz", str(root)]) == 1
     assert "brew install ffmpeg-full" in capsys.readouterr().err
     assert "config" not in fake_web and not (root / "dados").exists()
+
+
+@pytest.mark.parametrize("drive,code", [("{tipo: rclone, remote: 'gdrive:'}", 1), ("{tipo: pasta}", 0)],
+                         ids=["rclone", "pasta"])
+def test_run_with_the_rclone_drive_needs_rclone(tmp_path, fake_web, monkeypatch, capsys, drive, code):
+    """Sem o rclone, o Drive no Google falharia em todo envio, vídeo por vídeo; o `run` para logo na partida."""
+    port = free_port()
+    root = make_root(tmp_path, port)
+    (root / "plataforma.yaml").write_text(f"porta: {port}\ndrive: {drive}\n", encoding="utf-8")
+    tools = {"ffmpeg": "/usr/bin/ffmpeg", "ffprobe": "/usr/bin/ffprobe"}  # e nada de rclone
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: tools.get(name))
+    assert cli.main(["run", "--raiz", str(root)]) == code
+    err = capsys.readouterr().err
+    if code:
+        assert "erro: rclone não encontrado: instale com `brew install rclone`" in err
+        assert "config" not in fake_web  # nem o painel nem o pipeline chegaram a ser montados
+    else:
+        assert "rclone" not in err  # o Drive numa pasta local não precisa do rclone
 
 
 @pytest.mark.parametrize("file,text,expected", [
