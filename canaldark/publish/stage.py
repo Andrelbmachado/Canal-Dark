@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from canaldark.context import Ctx
 from canaldark.db import claim, get_video, now_iso, transition, update_fields
 from canaldark.drive import CAPTADOS, PUBLICADOS, USADOS, DriveError, pasta
+from canaldark.edit import render
 from canaldark.models import ChannelConfig, Destination, State, VideoRow
 from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status, reconnect_command
 from canaldark.publish.facebook import FB_DAILY_CAP, FacebookUploader
@@ -33,6 +34,8 @@ CANCEL_GRACE = 10  # past UPLOAD_GRACE, what the abandoned upload gets to unwind
 POSTED = ("publicado", "rascunho")
 RESOLVED = (*POSTED, "pulado")
 FAILED = "falhou"  # the network took the video, then reported a failure: not resolved, so the retry sends it again
+REEL_SECONDS = (3.0, 90.0)  # Facebook refuses Reels outside this, but only after the whole upload
+REEL_LENGTH = "o Facebook só aceita Reels de 3 a 90 s"
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok"}
 _DESTINATIONS = TypeAdapter(list[Destination])
 
@@ -394,6 +397,15 @@ async def _shielded(ctx: Ctx, job: Awaitable[PublishResult], name: str, video_id
         raise
 
 
+async def _final_seconds(video: Path) -> float | None:
+    """The final's length, or None when ffprobe cannot tell (the upload then goes ahead and the network decides)."""
+    try:
+        seconds = (await render.probe(video)).duration
+    except Exception:
+        return None
+    return seconds or None
+
+
 async def publish_video(ctx: Ctx, row: VideoRow) -> State:
     """Posts to every destination still pending; publicado when all are resolved, editado while some wait."""
     try:
@@ -429,6 +441,9 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
     title = (row.manchete or row.titulo_origem)[:100]
     text = caption(row, cfg)
     waiting = False
+    posted = any(s in POSTED for s in done.values())
+    skipped: list[str] = []  # why each destination of this pass was skipped
+    seconds: list[float | None] = []  # the final's length, read once per pass and only for the Facebook
     for n, dest in enumerate(pending):
         if ctx.stop.is_set():  # a stop never starts another upload: the networks left get the video after the restart
             await transition(ctx.db, row.id, State.editado)
@@ -440,7 +455,17 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
         if not is_connected(dest):
             await _record(ctx.db, row.id, dest, status="pulado", motivo="conta não conectada")
             await ctx.bus.log("publicacao", f"{name}: pulado, a conta não está conectada", "aviso", row.id)
+            skipped.append(f"{name}: a conta não está conectada")
             continue
+        if dest.plataforma == "facebook":
+            if not seconds:
+                seconds.append(await _final_seconds(video))
+            if seconds[0] is not None and not REEL_SECONDS[0] <= seconds[0] <= REEL_SECONDS[1]:
+                await _record(ctx.db, row.id, dest, status="pulado", motivo=REEL_LENGTH)
+                await ctx.bus.log("publicacao", f"{name}: pulado, {REEL_LENGTH} (este tem {seconds[0]:.0f} s)",
+                                  "aviso", row.id)
+                skipped.append(f"{name}: {REEL_LENGTH}")
+                continue
         current = datetime.now(timezone.utc)
         if _blocked(ctx, dest, current):
             waiting = True
@@ -466,7 +491,12 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
         except Exception as e:
             await _fail(ctx, row.id, f"falha ao publicar no {name}: {e}")
             return State.erro
+        posted = True
 
+    if not waiting and not posted:  # every destination skipped: publicado would archive a video that went nowhere
+        await _fail(ctx, row.id, f"o vídeo não saiu em nenhuma rede ({'; '.join(skipped)}); troque os destinos na aba "
+                                 "Publicação e clique em Tentar de novo")
+        return State.erro
     final = State.editado if waiting else State.publicado
     await transition(ctx.db, row.id, final)
     await ctx.bus.publish("video.estado", {"id": row.id, "estado": final.value})

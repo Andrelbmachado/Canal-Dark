@@ -14,6 +14,8 @@ from keyring.errors import NoKeyringError
 
 from canaldark.db import claim, get_video, insert_video, now_iso, recover, transition, update_fields
 from canaldark.drive import DriveError
+from canaldark.edit import render
+from canaldark.edit.render import MediaInfo
 from canaldark.models import PLATFORMS, Destination, DriveConfig, PlatformConfig, State, VideoRow
 from canaldark.publish import stage
 from canaldark.publish.base import (AuthExpired, PublishResult, RetryLater, account_status, reconnect_command,
@@ -279,6 +281,45 @@ async def test_override_destinations_are_used(ctx):
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert asked == [("youtube", "jogos"), ("tiktok", "politica")]
     assert {k: v[0] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "jogos", "tiktok": "politica"}
+
+
+def final_lasts(monkeypatch, seconds: float) -> list:
+    """O ffprobe diz que o final dura `seconds`; devolve a lista dos arquivos lidos."""
+    probed = []
+
+    async def probe(path):
+        probed.append(Path(path))
+        return MediaInfo(1080, 1920, seconds, True)
+
+    monkeypatch.setattr(render, "probe", probe)
+    return probed
+
+
+@pytest.mark.parametrize("seconds,sent", [(2.0, False), (3.0, True), (90.0, True), (120.0, False)])
+async def test_facebook_gets_only_reels_of_3_to_90_s(ctx, monkeypatch, seconds, sent):
+    # R3.1: o Facebook recusa Reels fora de 3 a 90 s depois do envio inteiro; o destino pula, e as outras redes (o
+    # TikTok, que vem depois) recebem o vídeo
+    probed = final_lasts(monkeypatch, seconds)
+    ups = uploaders(ctx)
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    facebook = (await pubs(ctx, vid))["facebook"][1:3]
+    assert facebook == (("publicado", None) if sent else ("pulado", "o Facebook só aceita Reels de 3 a 90 s"))
+    assert len(ups["facebook"].calls) == int(sent) and len(ups["tiktok"].calls) == 1
+    assert probed == [ctx.data / "editados" / str(vid) / "final.mp4"]  # uma leitura por passada
+
+
+async def test_video_that_goes_out_nowhere_goes_to_erro(ctx, cfg_factory, monkeypatch):
+    # só o Facebook, e o final tem 120 s: sem nenhuma rede, o vídeo não vira publicado (seria arquivado sem ter saído)
+    final_lasts(monkeypatch, 120.0)
+    ctx.cfgs["teste"] = cfg_factory(contas={"facebook": "teste"})
+    ups = uploaders(ctx)
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.erro
+    v = await get_video(ctx.db, vid)
+    assert (v.estado, v.fila_erro) == (State.erro, State.editado)
+    assert "não saiu em nenhuma rede" in v.erro and "3 a 90 s" in v.erro
+    assert ups["facebook"].calls == []
 
 
 async def test_tiktok_draft_counts_as_done(ctx):

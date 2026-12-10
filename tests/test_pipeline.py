@@ -214,8 +214,9 @@ async def test_full_cycle_in_ensaio(tmp_path, monkeypatch, fast, clip):
         async with ctx.db.execute("SELECT id FROM videos ORDER BY id") as cur:
             rows = {r.url_origem.rsplit("/", 1)[-1]: r for r in [await get_video(ctx.db, x["id"])
                                                                 for x in await cur.fetchall()]}
-        async with ctx.db.execute("SELECT COUNT(*) FROM publicacoes WHERE status = 'publicado'") as cur:
-            (published,) = await cur.fetchone()
+        async with ctx.db.execute("SELECT plataforma, status, motivo, COUNT(*) FROM publicacoes"
+                                  " GROUP BY plataforma, status, motivo") as cur:
+            published = {(r[0], r[1], r[2]): r[3] for r in await cur.fetchall()}
     finally:
         await ctx.db.close()
 
@@ -226,9 +227,13 @@ async def test_full_cycle_in_ensaio(tmp_path, monkeypatch, fast, clip):
     assert rows["v1"].pacote == rows["v2"].pacote == 1 and rows["v3"].pacote is None
     assert rows["v3"].estado == State.no_drive and (drive / "1-captados" / f"{rows['v3'].id}.mp4").is_file()
     assert sorted(f.name for f in finals) == sorted(f"{rows[v].id}.mp4" for v in ("v1", "v2"))
-    assert published == 8  # 2 vídeos × 4 redes, copiados para dados/ensaio
+    # 2 vídeos × 3 redes, copiados para dados/ensaio; o final de 2 s é curto para o Facebook (Reels de 3 a 90 s), e o
+    # ensaio pula o Facebook como a publicação de verdade pularia
+    assert published == {("youtube", "publicado", None): 2, ("instagram", "publicado", None): 2,
+                          ("tiktok", "publicado", None): 2,
+                          ("facebook", "pulado", "o Facebook só aceita Reels de 3 a 90 s"): 2}
     info = await probe(finals[0])
-    assert (info.width, info.height) == (1080, 1920) and info.has_audio
+    assert (info.width, info.height) == (1080, 1920) and info.has_audio and info.duration < 3
 
 
 async def test_recover_on_start(tmp_path):
