@@ -286,6 +286,18 @@ async def test_tiktok_draft_counts_as_done(ctx):
     assert (await pubs(ctx, vid))["tiktok"][1] == "rascunho"
 
 
+async def test_reason_given_by_the_network_is_recorded_and_warned(ctx):
+    # o YouTube aceitou, mas deixou o vídeo privado: o destino conta como publicado, com o motivo e um aviso no log
+    ups = uploaders(ctx)
+    reason = "o YouTube deixou o vídeo como privado: veja docs/contas.md"
+    ups["youtube"].motivo = reason
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert (await pubs(ctx, vid))["youtube"][1:3] == ("publicado", reason)
+    warned = [e["data"]["msg"] for e in await ctx.bus.recent_logs(100) if e["data"]["level"] == "aviso"]
+    assert warned == [f"YouTube (teste): {reason}"]
+
+
 async def test_daily_limit_keeps_video_pending(ctx):
     ups = uploaders(ctx)
     await add_posts(ctx, "instagram", "teste", 25, when=now() - timedelta(hours=23))

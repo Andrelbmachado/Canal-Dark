@@ -9,6 +9,7 @@ SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 CHUNK = 8 * 1024 * 1024
 CATEGORY_GAMING, CATEGORY_NEWS = "20", "25"
 NO_ANGLES = str.maketrans({"<": "‹", ">": "›"})  # the API refuses < and > in the title and the description
+PRIVACY = {"private": "privado", "unlisted": "não listado"}
 
 
 def authorize(account: str, client_secret: Path) -> None:
@@ -16,6 +17,14 @@ def authorize(account: str, client_secret: Path) -> None:
 
     creds = InstalledAppFlow.from_client_secrets_file(str(client_secret), SCOPES).run_local_server(port=0)
     save_secret("youtube", account, json.loads(creds.to_json()))
+
+
+def _privacy_reason(privacy: str | None) -> str | None:
+    """Why the video is not public, when YouTube kept it private or unlisted (projects without the API audit)."""
+    if privacy in (None, "public"):
+        return None
+    return (f"o YouTube deixou o vídeo como {PRIVACY.get(privacy, privacy)}: projetos do Google Cloud não "
+            "verificados só publicam vídeos privados até passar na auditoria da API (veja docs/contas.md)")
 
 
 class YouTubeUploader:
@@ -59,7 +68,8 @@ class YouTubeUploader:
                 raise RetryLater(f"cota do YouTube esgotada por hoje: {reason}") from e
             raise
         vid = response["id"]
-        return PublishResult(id_externo=vid, url=f"https://youtube.com/shorts/{vid}")
+        return PublishResult(id_externo=vid, url=f"https://youtube.com/shorts/{vid}",
+                             motivo=_privacy_reason((response.get("status") or {}).get("privacyStatus")))
 
     async def upload(self, video, title, description, tags, on_progress, synthetic=False) -> PublishResult:
         loop = asyncio.get_running_loop()

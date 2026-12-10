@@ -350,12 +350,14 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
             await _fail(ctx, row.id, f"falha ao publicar no {name}: {e}")
             return State.erro
         await _record(ctx.db, row.id, dest, status=res.status, id_externo=res.id_externo, url=res.url,
-                      publicado_em=now_iso())
+                      motivo=res.motivo, publicado_em=now_iso())
         if res.status == "rascunho":
             msg = f"{name}: rascunho na caixa de entrada do app; poste pelo celular com a legenda e os créditos"
         else:
             msg = f"publicado no {name}" + (f": {res.url}" if res.url else "")
         await ctx.bus.log("publicacao", msg, video_id=row.id)
+        if res.motivo:  # it went out, but not as expected (a video the YouTube left private)
+            await ctx.bus.log("publicacao", f"{name}: {res.motivo}", "aviso", row.id)
 
     final = State.editado if waiting else State.publicado
     await transition(ctx.db, row.id, final)

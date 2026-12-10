@@ -31,6 +31,7 @@ class PublishResult:
     id_externo: str
     url: str
     status: Literal["publicado", "rascunho"] = "publicado"   # rascunho: TikTok inbox, the user posts from the app
+    motivo: str | None = None  # the network took the video with a catch the user must see (in Portuguese)
 
 
 class Uploader(Protocol):
