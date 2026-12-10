@@ -81,11 +81,6 @@ async def build_ctx(root: Path, *, dry_run: bool) -> Ctx:
     keys = load_keys()
     (root / "dados").mkdir(parents=True, exist_ok=True)
     db = await open_db(root / "dados" / "plataforma.db")
-    # Modo autocommit. O db.claim deixa o UPDATE ... RETURNING aberto entre dois passos do aiosqlite; no modo padrão
-    # do sqlite3, o commit que outra corrotina faz nesse meio (um log, a transição de outro trabalhador) estoura com
-    # "SQL statements in progress". O setter público do aiosqlite roda fora da thread da conexão e o sqlite3 recusa,
-    # por isso a troca vai pela fila da própria conexão.
-    await db._execute(setattr, db._conn, "isolation_level", None)
     ctx = Ctx(db=db, bus=EventBus(db), cfgs=cfgs, plat=plat, drive=drive, root=root, styles=styles, memes=memes,
               dry_run=dry_run, keys=keys)
     ctx.get_uploader = publish_stage.real_uploaders(ctx)

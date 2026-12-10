@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 
 import pytest
@@ -194,6 +195,24 @@ async def test_claim_respects_channels_and_order(db):
     assert (await claim(db, S.descoberto, S.baixando, video_id=b)).id == b
     assert await claim(db, S.descoberto, S.baixando, video_id=b) is None
     assert (await get_video(db, b)).estado == S.baixando
+
+
+async def test_claim_survives_a_commit_from_another_coroutine(db):
+    """Um commit de outra corrotina no meio do claim (um log, a transição de outro trabalhador) não pode estourar
+    com "cannot commit transaction - SQL statements in progress"."""
+    vid = await add(db, estado=S.pronto)
+
+    async def log_line():
+        await db.execute("INSERT INTO eventos (tipo, dados, criado_em) VALUES ('log', '{}', ?)", (dbmod.now_iso(),))
+        await db.commit()
+
+    logged = asyncio.create_task(log_line())  # o commit dele cai entre os passos do claim
+    claimed = asyncio.create_task(claim(db, S.pronto, S.editando))
+    await asyncio.gather(logged, claimed)
+    assert claimed.result().id == vid
+    assert (await get_video(db, vid)).estado == S.editando
+    async with db.execute("SELECT COUNT(*) FROM eventos") as cur:
+        assert (await cur.fetchone())[0] == 1
 
 
 async def test_claim_resets_progress_and_guards_its_inputs(db):

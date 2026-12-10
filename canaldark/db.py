@@ -248,10 +248,12 @@ async def claim(db: aiosqlite.Connection, from_state: State, to_state: State, *,
     sql = (f"UPDATE videos SET estado = ?, etapa_progresso = 0, atualizado_em = ? "
            f"WHERE id = (SELECT id FROM videos WHERE {' AND '.join(where)} ORDER BY {order_sql} LIMIT 1) "
            f"RETURNING *")
-    async with db.execute(sql, (to_state.value, now_iso(), *params)) as cur:
-        r = await cur.fetchone()
+    # execute_fetchall roda e esgota o UPDATE ... RETURNING num só passo da thread do aiosqlite. Com execute + fetchone
+    # a instrução ficava aberta entre dois passos, e o commit de outra corrotina nesse meio estourava com
+    # "cannot commit transaction - SQL statements in progress".
+    rows = await db.execute_fetchall(sql, (to_state.value, now_iso(), *params))
     await db.commit()
-    return _row(r)
+    return _row(rows[0] if rows else None)
 
 
 async def update_fields(db: aiosqlite.Connection, video_id: int, **fields) -> None:
