@@ -102,6 +102,22 @@ async def test_trending_terms_cache():
     assert cached_terms("BR") == ["Flamengo", "Lula"] and cached_terms("US") == []
 
 
+async def test_trends_request_looks_like_a_plain_browser():
+    """O Google só vê um navegador comum: nem link para o repositório, nem nome do projeto ou do dono."""
+    sent = []
+
+    def ok(request):
+        sent.append(request)
+        return httpx.Response(200, text=RSS)
+
+    async with client_for(ok) as client:
+        assert await trending_terms(client, "BR") == ["Flamengo", "Lula"]
+    agent = sent[0].headers["User-Agent"]
+    assert agent.startswith("Mozilla/5.0 (") and "Safari/" in agent
+    for clue in ("http", "github", "andrelbmachado", "canal", "@", "+"):
+        assert clue not in agent.lower()
+
+
 async def test_cache_expires_after_ttl(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(trends, "_clock", lambda: clock[0])
