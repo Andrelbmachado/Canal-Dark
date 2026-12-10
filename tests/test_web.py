@@ -324,8 +324,10 @@ async def test_destinations_override_saved(ctx, client):
         assert r.status_code == 422 and isinstance(r.json()["detail"], str)
     assert json.loads((await get_video(ctx.db, vid)).destinos) == chosen
 
-    assert client.post(f"/api/videos/{vid}/destinations", json={"destinos": []}).status_code == 200
-    assert (await get_video(ctx.db, vid)).destinos == "[]"  # "não publicar" em todas as redes
+    # nenhuma rede deixaria o vídeo em editado para sempre, segurando o pacote do canal: ou uma rede, ou descartar
+    r = client.post(f"/api/videos/{vid}/destinations", json={"destinos": []})
+    assert (r.status_code, r.json()) == (422, {"detail": "escolha pelo menos uma rede ou descarte o vídeo"})
+    assert json.loads((await get_video(ctx.db, vid)).destinos) == chosen
 
     done = await add(ctx.db, State.publicado)
     assert client.post(f"/api/videos/{done}/destinations", json={"destinos": chosen}).status_code == 409

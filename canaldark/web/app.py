@@ -559,6 +559,8 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
     async def set_destinations(video_id: int, body: DestinationsBody):
         row = await must_get(video_id)
         chosen = [Destination(plataforma=d.plataforma, conta=d.conta.strip()) for d in body.destinos]
+        if not chosen:  # publish_worker would never take it, and the video would hold the channel's pack in editado
+            raise HTTPException(422, "escolha pelo menos uma rede ou descarte o vídeo")
         if any(not d.conta for d in chosen):
             raise HTTPException(422, "escolha uma conta para cada rede")
         networks = [d.plataforma for d in chosen]
@@ -567,7 +569,7 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         if row.estado in SENT:
             raise HTTPException(409, f"não dá para trocar os destinos de um vídeo em {row.estado.value}")
         await update_fields(ctx.db, row.id, destinos=json.dumps([d.model_dump() for d in chosen], ensure_ascii=False))
-        where = ", ".join(f"{d.plataforma}:{d.conta}" for d in chosen) or "nenhuma rede"
+        where = ", ".join(f"{d.plataforma}:{d.conta}" for d in chosen)
         return await changed(row, row.estado, "publicacao", f"destinos trocados: {where}")
 
     @app.post("/api/videos/{video_id}/publish-now")
