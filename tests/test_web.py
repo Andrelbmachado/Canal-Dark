@@ -776,6 +776,13 @@ async def test_ws_streams_events(ctx, client):
         assert replay["type"] == "log" and "pausad" in replay["data"]["msg"]
         assert client.post(f"/api/videos/{vid}/style", json={"estilo": "borrado"}).status_code == 200
         events = [ws.receive_json(), ws.receive_json()]
+        # Fecha do lado do cliente e espera o servidor terminar a limpeza antes de sair do with: o TestClient cancela a
+        # tarefa do servidor logo depois de mandar o fechamento, e com a máquina ocupada esse cancelamento pegava a
+        # limpeza no meio e a tarefa terminava como cancelada (o teste falhava de vez em quando).
+        ws.close(1000)
+        deadline = time.monotonic() + 5
+        while ctx.bus._subs and time.monotonic() < deadline:
+            time.sleep(0.01)
     assert {"type": "video.estado", "data": {"id": vid, "estado": "pronto"}} in [
         {"type": e["type"], "data": e["data"]} for e in events]
     assert any(e["type"] == "log" and e["data"]["video_id"] == vid for e in events)
