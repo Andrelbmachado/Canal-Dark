@@ -570,6 +570,16 @@ async def test_state_has_pack_progress_and_drive(ctx, pipe, client, cfg_factory,
     assert st["etapas_pausadas"] == {"captacao": [], "edicao": ["teste"], "publicacao": ["teste", "outro"]}
 
 
+async def test_stock_meter_counts_what_the_capture_counts(ctx, client):
+    """O medidor de estoque do painel é o mesmo número que a captação usa para parar: os vídeos da aba Captação e os
+    que falharam no envio ao Drive (o MP4 segue no disco). Os que falharam no download não contam."""
+    await add(ctx.db, State.no_drive)
+    await add(ctx.db, State.erro, fila_erro=State.baixado, erro="rclone copyto falhou")
+    await add(ctx.db, State.erro, fila_erro=State.descoberto, erro="não é Creative Commons")
+
+    assert client.get("/api/state").json()["estoque"]["teste"] == {"atual": 2, "max": 60}
+
+
 async def test_state_drive_usage_is_cached_and_never_blocks(ctx, pipe, monkeypatch):
     ctx.drive.usage = DriveUsage(95, 100)
     with TestClient(create_app(pipe, 8001), base_url=LOCAL) as c:

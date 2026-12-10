@@ -15,12 +15,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from canaldark.capture.stage import STOCK_STATES
+from canaldark.capture.stage import stock_count
 from canaldark.capture.trends import cached_terms
 from canaldark.config import replace_sources
 from canaldark.context import Ctx
-from canaldark.db import TAB_OF_QUEUE, TAB_STATES, WORKING, InvalidTransition, count_states, get_video, transition, \
-    update_fields
+from canaldark.db import TAB_OF_QUEUE, TAB_STATES, WORKING, InvalidTransition, get_video, transition, update_fields
 from canaldark.drive import CAPTADOS, pasta
 from canaldark.edit.layout import FONT
 from canaldark.edit.styles import available_styles
@@ -427,7 +426,7 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         now = _now()
         pauses = [{"channel": c, "stage": s, "until": u.isoformat() if u else None}
                   for (c, s), u in list(pipeline.paused.items()) if u is None or u > now]
-        stock = {channel: {"atual": await count_states(ctx.db, channel, STOCK_STATES), "max": cfg.estoque_max}
+        stock = {channel: {"atual": await stock_count(ctx.db, channel), "max": cfg.estoque_max}
                  for channel, cfg in ctx.cfgs.items()}
         return {
             "canais": [{"id": channel, "nome": cfg.nome, "texto_base": cfg.texto_base}
