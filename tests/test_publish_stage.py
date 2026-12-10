@@ -1,9 +1,14 @@
 """Etapa de publicação: destinos, legenda, contas conectadas, limites, horário, ensaio e arquivamento no Drive."""
 import asyncio
 import json
+import os
+import shutil
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -11,9 +16,13 @@ from keyring.errors import NoKeyringError
 
 from canaldark.db import claim, get_video, insert_video, now_iso, recover, transition, update_fields
 from canaldark.drive import DriveError
+from canaldark.edit import render
+from canaldark.edit.render import MediaInfo
 from canaldark.models import PLATFORMS, Destination, DriveConfig, PlatformConfig, State, VideoRow
+from canaldark.pack import start_next_pack
 from canaldark.publish import stage
-from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status, save_secret
+from canaldark.publish.base import (AuthExpired, PublishResult, RetryLater, account_status, reconnect_command,
+                                   save_secret)
 from canaldark.publish.facebook import FacebookUploader
 from canaldark.publish.instagram import InstagramUploader
 from canaldark.publish.stage import (PublishBlocked, archive_video, caption, claim_due, destinations, publish_now,
@@ -21,6 +30,7 @@ from canaldark.publish.stage import (PublishBlocked, archive_video, caption, cla
 from canaldark.publish.tiktok import TikTokUploader
 from canaldark.publish.youtube import YouTubeUploader
 from canaldark.rules import SP
+from tests.fakes.uploader import uploaders
 
 
 class MemoryKeyring(KeyringBackend):
@@ -58,36 +68,6 @@ def vault():
 def connect(*platforms: str, account: str = "teste") -> None:
     for p in platforms:
         save_secret(p, account, {"token": "x"})
-
-
-class FakeUploader:
-    """Uploader falso: cada item de `fails` é usado numa chamada (None = sucesso)."""
-
-    def __init__(self, *fails, status: str = "publicado"):
-        self.fails, self.status, self.calls = list(fails), status, []
-
-    async def upload(self, video, title, description, tags, on_progress, synthetic=False):
-        self.calls.append({"video": Path(video), "title": title, "description": description, "tags": list(tags),
-                           "synthetic": synthetic})
-        if self.fails:
-            exc = self.fails.pop(0)
-            if exc is not None:
-                raise exc
-        await on_progress(100)
-        n = len(self.calls)
-        return PublishResult(id_externo=f"id{n}", url=f"https://exemplo/{n}", status=self.status)
-
-
-def uploaders(ctx, asked: list | None = None, **fails) -> dict[str, FakeUploader]:
-    ups = {p: FakeUploader(*fails.get(p, ())) for p in PLATFORMS}
-
-    def get(platform, account):
-        if asked is not None:
-            asked.append((platform, account))
-        return ups[platform]
-
-    ctx.get_uploader = get
-    return ups
 
 
 async def seed(ctx, n: int = 0, *, nota: float = 20.0, final: bool = True, **fields) -> int:
@@ -306,12 +286,63 @@ async def test_override_destinations_are_used(ctx):
     assert {k: v[0] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "jogos", "tiktok": "politica"}
 
 
+def final_lasts(monkeypatch, seconds: float) -> list:
+    """O ffprobe diz que o final dura `seconds`; devolve a lista dos arquivos lidos."""
+    probed = []
+
+    async def probe(path):
+        probed.append(Path(path))
+        return MediaInfo(1080, 1920, seconds, True)
+
+    monkeypatch.setattr(render, "probe", probe)
+    return probed
+
+
+@pytest.mark.parametrize("seconds,sent", [(2.0, False), (3.0, True), (90.0, True), (120.0, False)])
+async def test_facebook_gets_only_reels_of_3_to_90_s(ctx, monkeypatch, seconds, sent):
+    # R3.1: o Facebook recusa Reels fora de 3 a 90 s depois do envio inteiro; o destino pula, e as outras redes (o
+    # TikTok, que vem depois) recebem o vídeo
+    probed = final_lasts(monkeypatch, seconds)
+    ups = uploaders(ctx)
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    facebook = (await pubs(ctx, vid))["facebook"][1:3]
+    assert facebook == (("publicado", None) if sent else ("pulado", "o Facebook só aceita Reels de 3 a 90 s"))
+    assert len(ups["facebook"].calls) == int(sent) and len(ups["tiktok"].calls) == 1
+    assert probed == [ctx.data / "editados" / str(vid) / "final.mp4"]  # uma leitura por passada
+
+
+async def test_video_that_goes_out_nowhere_goes_to_erro(ctx, cfg_factory, monkeypatch):
+    # só o Facebook, e o final tem 120 s: sem nenhuma rede, o vídeo não vira publicado (seria arquivado sem ter saído)
+    final_lasts(monkeypatch, 120.0)
+    ctx.cfgs["teste"] = cfg_factory(contas={"facebook": "teste"})
+    ups = uploaders(ctx)
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.erro
+    v = await get_video(ctx.db, vid)
+    assert (v.estado, v.fila_erro) == (State.erro, State.editado)
+    assert "não saiu em nenhuma rede" in v.erro and "3 a 90 s" in v.erro
+    assert ups["facebook"].calls == []
+
+
 async def test_tiktok_draft_counts_as_done(ctx):
     ups = uploaders(ctx)
     ups["tiktok"].status = "rascunho"
     vid = await seed(ctx)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert (await pubs(ctx, vid))["tiktok"][1] == "rascunho"
+
+
+async def test_reason_given_by_the_network_is_recorded_and_warned(ctx):
+    # o YouTube aceitou, mas deixou o vídeo privado: o destino conta como publicado, com o motivo e um aviso no log
+    ups = uploaders(ctx)
+    reason = "o YouTube deixou o vídeo como privado: veja docs/contas.md"
+    ups["youtube"].motivo = reason
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert (await pubs(ctx, vid))["youtube"][1:3] == ("publicado", reason)
+    warned = [e["data"]["msg"] for e in await ctx.bus.recent_logs(100) if e["data"]["level"] == "aviso"]
+    assert warned == [f"YouTube (teste): {reason}"]
 
 
 async def test_daily_limit_keeps_video_pending(ctx):
@@ -366,13 +397,43 @@ async def test_retry_later_cooldown_and_auth_expired_pause(ctx):
     assert await claim_due(ctx, now()) is None  # YouTube esperando e Instagram pausado
 
     ctx.cooldown[("youtube", "teste")] = datetime.now(timezone.utc) - timedelta(seconds=1)  # a espera acabou
-    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado  # o Instagram segue pausado
+    # o vídeo já saiu e só a conta vencida falta: ela pausa só a si mesma, e o vídeo termina sem ela
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert (len(ups["youtube"].calls), len(ups["instagram"].calls)) == (2, 1)
+    expired = f"conta expirada; reconecte com `{reconnect_command('instagram', 'teste')}`"
+    assert {k: v[1:3] for k, v in (await pubs(ctx, vid)).items()} == {
+        "youtube": ("publicado", None), "instagram": ("pulado", expired), "facebook": ("publicado", None),
+        "tiktok": ("publicado", None)}
 
-    ctx.paused_accounts.clear()  # o André reconectou e retomou
+    ctx.paused_accounts.clear()  # o André reconectou e retomou: o próximo vídeo vai também para o Instagram
+    nxt = await seed(ctx, 1)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert len(ups["instagram"].calls) == 2
-    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {p: "publicado" for p in PLATFORMS}
+    assert {k: v[1] for k, v in (await pubs(ctx, nxt)).items()} == {p: "publicado" for p in PLATFORMS}
+
+
+async def test_video_left_only_with_an_expired_account_finishes_without_a_slot(ctx):
+    uploaders(ctx)
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    done = await seed(ctx, 0, nota=3, destinos=both)
+    await stage._record(ctx.db, done, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=at(15, 9).isoformat())
+    fresh = await seed(ctx, 1, nota=5)
+    ctx.paused_accounts.add(("tiktok", "teste"))
+
+    r = await claim_due(ctx, at(16, 8))  # antes do horário das 09:00: não há o que postar, só terminar
+    assert r.id == done
+    assert await publish_video(ctx, r) == State.publicado
+    assert await claim_due(ctx, at(16, 8)) is None  # o outro espera o horário, que continua livre
+    assert (await claim_due(ctx, at(16, 9, 5))).id == fresh
+
+
+async def test_expired_account_waits_while_the_video_has_not_gone_out(ctx):
+    ups = uploaders(ctx, youtube=[AuthExpired("token vencido")])
+    vid = await seed(ctx, destinos=json.dumps([{"plataforma": "youtube", "conta": "teste"}]))
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado  # pular aqui o tiraria de tudo
+    assert await pubs(ctx, vid) == {} and len(ups["youtube"].calls) == 1
+    assert await claim_due(ctx, now()) is None
 
 
 async def test_other_failure_goes_to_erro_and_retry_skips_done(ctx):
@@ -466,14 +527,93 @@ async def test_publish_now_ignores_the_slot(ctx):
 async def test_dry_run_copies_to_ensaio(ctx):
     assert ctx.dry_run and ctx.get_uploader is None  # sem uploader definido, o ensaio usa o DryRunUploader
     vid = await seed(ctx)
+    final = Path((await get_video(ctx.db, vid)).caminho_final)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
 
-    copies = sorted((ctx.data / "ensaio").glob("*.mp4"))
-    assert sorted(c.name.split("-")[0] for c in copies) == sorted(PLATFORMS)
-    assert all(c.read_bytes() == b"final" for c in copies)
-    assert "Créditos: @autor (https://youtu.be/v0)" in copies[0].with_suffix(".txt").read_text(encoding="utf-8")
-    assert all(status == "publicado" and url.startswith("file://")
-               for _, status, _, url in (await pubs(ctx, vid)).values())
+    # um MP4 por vídeo, não um por rede, e um .txt por rede com o que cada uma receberia
+    folder = ctx.data / "ensaio"
+    media = folder / f"{vid}-final.mp4"
+    notes = [f"{vid}-final-{p}.txt" for p in PLATFORMS]
+    assert sorted(p.name for p in folder.iterdir()) == sorted([media.name, *notes])
+    assert media.samefile(final)  # um link para o final: o ensaio não ocupa o disco de novo
+    assert "Créditos: @autor (https://youtu.be/v0)" in (folder / f"{vid}-final-tiktok.txt").read_text(encoding="utf-8")
+    assert {(status, url) for _, status, _, url in (await pubs(ctx, vid)).values()} == {
+        ("publicado", media.resolve().as_uri())}
+    shutil.rmtree(final.parent)  # o arquivamento apaga o final; a cópia do ensaio continua lá
+    assert media.read_bytes() == b"final"
+
+
+async def test_dry_run_copies_when_it_cannot_link(ctx, monkeypatch):
+    def no_link(src, dst):
+        raise OSError(18, "Invalid cross-device link")
+    monkeypatch.setattr(stage.os, "link", no_link)
+    vid = await seed(ctx)
+    final = Path((await get_video(ctx.db, vid)).caminho_final)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    media = ctx.data / "ensaio" / f"{vid}-final.mp4"
+    assert media.read_bytes() == b"final" and not media.samefile(final)
+    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == 1
+
+
+async def test_ensaio_link_survives_a_space_and_a_percent_in_the_path(tmp_path):
+    # o projeto do André fica em ".../Trabalho/Canal Dark": o link precisa sair codificado, e o painel, lê-lo
+    base = tmp_path / "Canal Dark 100%"
+    video = base / "dados" / "editados" / "7" / "final.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"final")
+
+    async def progress(pct):
+        pass
+
+    res = await stage.DryRunUploader("youtube", base / "dados" / "ensaio").upload(video, "T", "L", [], progress)
+    assert res.url == (base / "dados" / "ensaio" / "7-final.mp4").resolve().as_uri()
+    assert "/Canal%20Dark%20100%25/dados/ensaio/7-final.mp4" in res.url
+
+
+def test_prune_ensaio_deletes_only_what_is_older_than_7_days(tmp_path):
+    folder = tmp_path / "ensaio"
+    folder.mkdir()
+    week_ago = time.time() - 7 * 86400
+    for name, mtime in (("1-final.mp4", week_ago - 60), ("1-final-youtube.txt", week_ago - 60),
+                        ("2-final.mp4", week_ago + 3600)):
+        (folder / name).write_bytes(b"x")
+        os.utime(folder / name, (mtime, mtime))
+    assert stage.prune_ensaio(folder) == 2
+    assert [p.name for p in folder.iterdir()] == ["2-final.mp4"]
+    assert stage.prune_ensaio(tmp_path / "nunca-existiu") == 0
+
+
+async def test_worker_prunes_ensaio_when_it_starts_and_then_once_a_day(ctx, monkeypatch):
+    monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
+    monkeypatch.setattr(stage, "PRUNE_EVERY", 0.5)  # um dia, encurtado
+    folder = ctx.data / "ensaio"
+    folder.mkdir(parents=True)
+    week_ago = time.time() - 7 * 86400
+
+    def aged(name: str) -> Path:
+        f = folder / name
+        f.write_bytes(b"x")
+        os.utime(f, (week_ago - 60, week_ago - 60))
+        return f
+
+    async def gone(f: Path) -> None:
+        deadline = time.monotonic() + 3
+        while f.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert not f.exists()
+
+    first = aged("1-final.mp4")
+    task = asyncio.create_task(stage.publish_worker(ctx))
+    try:
+        await gone(first)  # ao começar
+        second = aged("2-final.mp4")
+        await asyncio.sleep(0.2)
+        assert second.exists()  # uma limpeza por dia, não a cada volta
+        await gone(second)
+    finally:
+        ctx.stop.set()
+        await asyncio.wait_for(task, 5)
+    assert "dados/ensaio: 1 arquivo(s) com mais de 7 dias apagado(s)" in await log_messages(ctx)
 
 
 async def test_real_uploaders_pick_platform_classes_and_tiktok_mode(ctx, cfg_factory):
@@ -517,6 +657,32 @@ async def test_workers_publish_then_archive(ctx, monkeypatch):
     assert await archived()
 
 
+async def test_expired_account_pauses_only_itself_and_the_next_pack_starts(ctx, monkeypatch):
+    # o vídeo já saiu no YouTube e o token do TikTok venceu: só a conta para, e o canal ganha o pacote seguinte
+    monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
+    monkeypatch.setattr(stage, "ARCHIVE_IDLE_SLEEP", 0.01)
+    ups = uploaders(ctx)
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    vid = await seed(ctx, destinos=both, pacote=1)
+    await stage._record(ctx.db, vid, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=now_iso())
+    ctx.paused_accounts.add(("tiktok", "teste"))
+    waiting = [await insert_video(ctx.db, "teste", f"https://youtu.be/n{i}", "t", estado=State.no_drive)
+               for i in range(2)]
+    assert await start_next_pack(ctx, "teste") == []  # o pacote 1 ainda está aberto
+
+    async def archived():
+        return (await get_video(ctx.db, vid)).estado == State.arquivado
+
+    await _run(ctx, stage.publish_worker, stage.archive_worker, until=archived, timeout=2.0)
+    expired = f"conta expirada; reconecte com `{reconnect_command('tiktok', 'teste')}`"
+    assert {k: v[1:3] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": ("publicado", None),
+                                                                      "tiktok": ("pulado", expired)}
+    assert await archived() and not any(u.calls for u in ups.values())
+    assert f"TikTok (teste): pulado, {expired}" in await log_messages(ctx)
+    assert sorted(await start_next_pack(ctx, "teste")) == waiting
+
+
 async def test_worker_warns_once_when_no_account_is_connected(ctx, vault, monkeypatch):
     monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
     ctx.dry_run = False
@@ -529,6 +695,7 @@ async def test_worker_warns_once_when_no_account_is_connected(ctx, vault, monkey
     await _run(ctx, stage.publish_worker, until=never, timeout=0.3)
     warnings = [m for m in await log_messages(ctx) if "nenhuma conta conectada" in m]
     assert len(warnings) == 1 and "teste" in warnings[0]
+    assert all(f"`{reconnect_command(p, 'teste')}`" in warnings[0] for p in PLATFORMS)  # os comandos do quadro Contas
 
 
 async def test_archive_worker_respects_paused_channel(ctx, monkeypatch):
@@ -541,6 +708,189 @@ async def test_archive_worker_respects_paused_channel(ctx, monkeypatch):
 
     await _run(ctx, stage.archive_worker, until=never, timeout=0.2)
     assert (await get_video(ctx.db, vid)).estado == State.publicado
+
+
+# ---- parada no meio de um envio ------------------------------------------------
+
+
+class ThreadUploader:
+    """Como o YouTubeUploader: o envio inteiro roda numa thread, e cancelar a tarefa não para a thread."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.done, self.started = seconds, [], threading.Event()
+
+    async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+        def send():
+            self.started.set()
+            time.sleep(self.seconds)  # os bytes subindo
+            self.done.append(Path(video).name)  # o envio terminou: o Short está no ar
+            return PublishResult(id_externo=f"yt{len(self.done)}", url="https://youtube.com/shorts/x")
+
+        return await asyncio.to_thread(send)
+
+
+async def test_worker_cancelled_mid_upload_records_it_and_never_posts_twice(ctx, cfg_factory):
+    # R3.2: o stop cancela o trabalhador no meio do envio ao YouTube, e a thread termina o envio mesmo assim. Depois do
+    # recover, a volta seguinte não pode mandar o mesmo vídeo de novo
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    up = ThreadUploader(0.3)
+    ctx.get_uploader = lambda platform, account: up
+    vid = await seed(ctx)
+    worker = asyncio.create_task(stage.publish_worker(ctx))
+    assert await asyncio.to_thread(up.started.wait, 5)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(worker, 5)
+    deadline = time.monotonic() + 5
+    while not up.done and time.monotonic() < deadline:  # o Short vai ao ar mesmo com a tarefa cancelada
+        await asyncio.sleep(0.01)
+
+    assert await recover(ctx.db) == 1
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert up.done == ["final.mp4"]
+    assert list((await pubs(ctx, vid)).values()) == [("teste", "publicado", None, "https://youtube.com/shorts/x")]
+
+
+async def test_stop_during_an_upload_starts_no_other(ctx):
+    # parada pedida durante o envio ao YouTube: nenhuma rede nova começa; o vídeo volta para editado e as outras redes
+    # recebem o vídeo quando a plataforma voltar
+    ups = uploaders(ctx)
+    youtube = ups["youtube"].upload
+
+    async def stopping(*args, **kwargs):
+        ctx.stop.set()  # o André parou a plataforma enquanto o YouTube recebia o vídeo
+        return await youtube(*args, **kwargs)
+
+    ups["youtube"].upload = stopping
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado
+    assert [p for p in PLATFORMS if ups[p].calls] == ["youtube"]
+    assert (await get_video(ctx.db, vid)).estado == State.editado
+    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "publicado"}
+
+    ctx.stop.clear()  # a plataforma voltou
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert all(len(ups[p].calls) == 1 for p in PLATFORMS)
+
+
+async def test_stop_waits_for_the_upload_under_way_even_when_asked_again(ctx, cfg_factory):
+    # cortado no meio, o envio pode virar post mesmo assim, e a volta postaria de novo: a parada espera o envio
+    # terminar e gravá-lo, e nem um segundo pedido de parada apressa a espera
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Slow:
+        async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+            started.set()
+            await release.wait()
+            return PublishResult(id_externo="yt1", url="https://youtube.com/shorts/yt1")
+
+    ctx.get_uploader = lambda platform, account: Slow()
+    vid = await seed(ctx)
+    task = asyncio.create_task(publish_video(ctx, await claim_due(ctx, now())))
+    await asyncio.wait_for(started.wait(), 5)
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0.05)
+    assert not task.done()  # ainda esperando o envio
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert (await pubs(ctx, vid))["youtube"][1] == "publicado"
+    assert any("espero o envio ao YouTube (teste) terminar" in m for m in await log_messages(ctx))
+
+
+async def test_upload_still_running_at_the_deadline_is_given_up(ctx, cfg_factory, monkeypatch):
+    monkeypatch.setattr(stage, "UPLOAD_GRACE", 0.2)
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    started, gave_up = asyncio.Event(), asyncio.Event()
+
+    class Stuck:
+        async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                gave_up.set()
+                raise
+
+    ctx.get_uploader = lambda platform, account: Stuck()
+    vid = await seed(ctx)
+    task = asyncio.create_task(publish_video(ctx, await claim_due(ctx, now())))
+    await asyncio.wait_for(started.wait(), 5)
+    began = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    waited = time.monotonic() - began
+    assert gave_up.is_set() and 0.15 < waited < 2
+    assert await pubs(ctx, vid) == {}
+
+
+def facebook_graph(polls: list, finishes: list):
+    """A Graph API do Facebook, sem rede: start, rupload e finish dão certo; cada status vem, em ordem, de `polls`."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url.copy_with(query=None))
+        if request.method == "POST" and url.endswith("/123/video_reels"):
+            if b"upload_phase=start" in request.content:
+                return httpx.Response(200, json={"video_id": "V9"})
+            finishes.append(request)
+            return httpx.Response(200, json={"success": True})
+        if request.method == "POST" and "rupload.facebook.com" in url:
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and url.endswith("/V9"):
+            return httpx.Response(200, json={"status": polls.pop(0)})
+        return httpx.Response(404, json={"error": {"message": f"rota inesperada: {request.method} {url}"}})
+    return handler
+
+
+async def test_facebook_failure_after_finish_leaves_the_destination_open(ctx, cfg_factory, vault, monkeypatch):
+    # o Reel saiu no finish, e a checagem do status disse depois que o processamento falhou: o destino fica "falhou"
+    # (fora dos resolvidos), o vídeo vai para erro, e o "Tentar de novo" envia o Reel outra vez
+    from canaldark.publish import facebook as fb
+
+    monkeypatch.setattr(fb, "POLL_EVERY", 0)
+    ctx.dry_run = False
+    ctx.cfgs["teste"] = cfg_factory(contas={"facebook": "teste"})
+    save_secret("facebook", "teste", {"token": "PTK", "page_id": "123"})
+    broken = {"video_status": "error",
+              "processing_phase": {"status": "error", "error": {"message": "vídeo corrompido"}}}
+    polls, finishes = [broken], []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(facebook_graph(polls, finishes)))
+    uploader = FacebookUploader("teste", client=client)
+    ctx.get_uploader = lambda platform, account: uploader
+    vid = await seed(ctx)
+    try:
+        assert await publish_video(ctx, await claim_due(ctx, now())) == State.erro
+        _, status, motivo, _ = (await pubs(ctx, vid)).get("facebook", (None,) * 4)
+        assert status == "falhou" and status not in stage.RESOLVED and "vídeo corrompido" in motivo
+        v = await get_video(ctx.db, vid)
+        assert (v.estado, v.fila_erro) == (State.erro, State.editado) and "vídeo corrompido" in v.erro
+
+        await transition(ctx.db, vid, State.editado)  # "Tentar de novo"
+        polls.append({"video_status": "ready", "publishing_phase": {"status": "complete"}})
+        assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+        assert len(finishes) == 2 and (await pubs(ctx, vid))["facebook"][1] == "publicado"
+    finally:
+        await client.aclose()
+
+
+async def test_dry_run_reports_the_copy_as_sent(ctx):
+    video = ctx.data / "editados" / "1" / "final.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"final")
+    sent = []
+
+    async def on_sent(res):
+        sent.append(res)
+
+    async def progress(pct):
+        pass
+
+    res = await stage.DryRunUploader("youtube", ctx.data / "ensaio").upload(video, "T", "L", [], progress,
+                                                                            on_sent=on_sent)
+    assert sent == [res]
 
 
 # ---- arquivamento --------------------------------------------------------------
@@ -597,6 +947,43 @@ async def test_archive_keeps_original_when_configured(ctx):
     assert v.remoto_bruto == f"teste/4-originais-usados/{r.id}.mp4"
     assert ctx.drive.files == {v.remoto_final: b"final", f"teste/4-originais-usados/{r.id}.mp4": b"orig",
                                f"teste/4-originais-usados/{r.id}.info.json": b"{}"}
+
+
+async def test_archive_resumes_when_the_kept_original_moved_before_a_crash(ctx):
+    # R3.3: caiu logo depois de o original ir para 4-originais-usados, antes de o banco saber; o banco ainda diz
+    # 2-em-edicao. A volta não pode ficar presa em erro tentando mover um arquivo que já saiu de lá
+    ctx.plat = PlatformConfig(drive=DriveConfig(manter_originais=True))
+    r = await seed_published(ctx)
+    kept = f"teste/4-originais-usados/{r.id}.mp4"
+    ctx.drive.files[kept] = ctx.drive.files.pop(f"teste/2-em-edicao/{r.id}.mp4")
+    remoto = f"teste/3-publicados/2026-10-16/{r.id}.mp4"
+    ctx.drive.files[remoto] = b"final"
+    Path(r.caminho_final).unlink()
+    await update_fields(ctx.db, r.id, remoto_final=remoto)
+    assert await recover(ctx.db) == 1
+    r = await claim(ctx.db, State.publicado, State.arquivando, video_id=r.id)
+
+    assert await archive_video(ctx, r) == State.arquivado
+    assert (await get_video(ctx.db, r.id)).remoto_bruto == kept
+    assert ctx.drive.files == {remoto: b"final", kept: b"orig", f"teste/4-originais-usados/{r.id}.info.json": b"{}"}
+
+
+async def test_kept_original_is_recorded_before_it_moves(ctx, monkeypatch):
+    # como o remoto_final: o caminho novo vai para o banco antes do mover, e uma queda logo depois não perde o arquivo
+    ctx.plat = PlatformConfig(drive=DriveConfig(manter_originais=True))
+    r = await seed_published(ctx)
+    move = ctx.drive.mover
+
+    async def dies_right_after(remoto, folder):
+        dest = await move(remoto, folder)
+        if remoto.endswith(".mp4"):
+            raise asyncio.CancelledError  # o SIGTERM chegou logo depois de o rclone mover o original
+        return dest
+
+    monkeypatch.setattr(ctx.drive, "mover", dies_right_after)
+    with pytest.raises(asyncio.CancelledError):
+        await archive_video(ctx, r)
+    assert (await get_video(ctx.db, r.id)).remoto_bruto == f"teste/4-originais-usados/{r.id}.mp4"
 
 
 async def test_archive_resumes_after_crash(ctx):

@@ -20,11 +20,13 @@ from canaldark.drive import DriveError, DriveUsage
 from canaldark.edit.layout import FONT
 from canaldark.models import PLATFORMS, State
 from canaldark.publish import stage as publish_stage
-from canaldark.publish.base import save_secret
+from canaldark.publish import base as publish_base
+from canaldark.publish.base import AuthExpired, RetryLater, save_secret
 from canaldark.rules import SP
 from canaldark.web import app as webapp
 from canaldark.web.app import create_app
 from tests.fakes.drive import FakeDrive
+from tests.fakes.uploader import uploaders
 
 with warnings.catch_warnings():  # o TestClient do Starlette prefere o pacote httpx2, que não está no venv
     warnings.simplefilter("ignore")
@@ -38,7 +40,7 @@ _n = itertools.count(1)
 
 
 class FakePipeline:
-    """O que o painel usa do Pipeline da T6: o ctx, as pausas e o "Buscar agora"."""
+    """O que o painel usa do Pipeline da T6: o ctx, as pausas, o "Buscar agora" e o "Publicar agora"."""
 
     def __init__(self, ctx, novos: int = 3):
         self.ctx, self.novos = ctx, novos
@@ -61,6 +63,9 @@ class FakePipeline:
         self.ctx.cfgs[channel]  # KeyError para canal desconhecido, como o Pipeline
         self.captured.append(channel)
         return self.novos
+
+    async def publish_now(self, video_id: int):
+        return await publish_stage.publish_now(self.ctx, video_id)  # o Pipeline só o roda fora da requisição
 
 
 class MemoryKeyring(KeyringBackend):
@@ -319,8 +324,10 @@ async def test_destinations_override_saved(ctx, client):
         assert r.status_code == 422 and isinstance(r.json()["detail"], str)
     assert json.loads((await get_video(ctx.db, vid)).destinos) == chosen
 
-    assert client.post(f"/api/videos/{vid}/destinations", json={"destinos": []}).status_code == 200
-    assert (await get_video(ctx.db, vid)).destinos == "[]"  # "não publicar" em todas as redes
+    # nenhuma rede deixaria o vídeo em editado para sempre, segurando o pacote do canal: ou uma rede, ou descartar
+    r = client.post(f"/api/videos/{vid}/destinations", json={"destinos": []})
+    assert (r.status_code, r.json()) == (422, {"detail": "escolha pelo menos uma rede ou descarte o vídeo"})
+    assert json.loads((await get_video(ctx.db, vid)).destinos) == chosen
 
     done = await add(ctx.db, State.publicado)
     assert client.post(f"/api/videos/{done}/destinations", json={"destinos": chosen}).status_code == 409
@@ -371,7 +378,8 @@ async def test_publish_now_in_ensaio_and_blocked(ctx, client, monkeypatch):
     r = client.post(f"/api/videos/{vid}/publish-now")
     assert r.status_code == 200 and r.json()["estado"] == "publicado"
     assert (await get_video(ctx.db, vid)).estado == State.publicado
-    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == len(PLATFORMS)
+    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == 1  # um MP4 por vídeo, com um .txt por rede
+    assert len(list((ctx.data / "ensaio").glob("*.txt"))) == len(PLATFORMS)
 
     early = await add(ctx.db, State.pronto)
     r = client.post(f"/api/videos/{early}/publish-now")
@@ -385,6 +393,55 @@ async def test_publish_now_in_ensaio_and_blocked(ctx, client, monkeypatch):
     other = await add(ctx.db, State.editado)
     r = client.post(f"/api/videos/{other}/publish-now")
     assert r.status_code == 409 and r.json() == {"detail": "pausa eleitoral: motivo qualquer"}
+
+
+async def test_publish_now_reports_a_failed_upload(ctx, client):
+    # R5.3: o envio falhou e o vídeo foi para erro; o painel não pode dizer "Publicação concluída"
+    uploaders(ctx, tiktok=[RuntimeError("TikTok respondeu 500")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert (r.status_code, r.json()) == (502, {"detail": "falha ao publicar no TikTok (teste): TikTok respondeu 500"})
+    assert (await get_video(ctx.db, vid)).estado == State.erro
+
+
+async def test_publish_now_says_what_still_waits(ctx, client):
+    # nenhuma rede aceitou o vídeo agora: ele continua em editado, e o painel diz o motivo de cada uma
+    uploaders(ctx, **{p: [RetryLater(f"limite do {p} atingido")] for p in PLATFORMS})
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert r.status_code == 409
+    assert r.json()["detail"] == ("nada saiu agora; esperam: YouTube (teste): limite do youtube atingido; "
+                                  "Instagram (teste): limite do instagram atingido; Facebook (teste): limite do "
+                                  "facebook atingido; TikTok (teste): limite do tiktok atingido")
+    assert (await get_video(ctx.db, vid)).estado == State.editado
+
+
+async def test_publish_now_says_where_it_went_and_what_waits(ctx, client):
+    uploaders(ctx, tiktok=[RetryLater("limite do TikTok atingido")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert (r.status_code, r.json()) == (409, {"detail": "saiu em YouTube (teste), Instagram (teste), Facebook "
+                                                         "(teste); ainda espera: TikTok (teste): limite do TikTok "
+                                                         "atingido"})
+
+
+async def test_logged_reconnect_command_is_the_panels(ctx, client, vault):
+    # o log de um token vencido manda rodar o mesmo comando do quadro Contas, com as opções que cada rede pede
+    ctx.dry_run = False
+    for platform in PLATFORMS:
+        save_secret(platform, "teste", {"token": "x"})
+    uploaders(ctx, tiktok=[AuthExpired("token do TikTok (teste) recusado")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=20.0)
+    await with_files(ctx, vid)
+    client.post(f"/api/videos/{vid}/publish-now")
+
+    panel = client.get("/api/accounts").json()["tiktok"][0]["comando"]
+    logged = [e["data"]["msg"] for e in await ctx.bus.recent_logs(100) if "TikTok (teste)" in e["data"]["msg"]]
+    assert any(f"reconecte com `{panel}`" in msg for msg in logged), logged
+    assert panel == publish_base.reconnect_command("tiktok", "teste") and "--client-key" in panel
 
 
 async def test_accounts_status(ctx, client, vault, cfg_factory):

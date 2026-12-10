@@ -199,7 +199,7 @@ button.chip { cursor: pointer; }
 .chip.ok, .chip.st-publicado, .chip.conta-conectada { color: var(--verde); border-color: rgba(62, 207, 142, .4); }
 .chip.alerta, .chip.st-rascunho, .chip.conta-falta { color: var(--amarelo); border-color: rgba(242, 193, 78, .4); }
 .chip.st-pulado { color: var(--suave); }
-.chip.conta-expirada { color: var(--vermelho); border-color: rgba(240, 100, 100, .45); }
+.chip.conta-expirada, .chip.st-falhou { color: var(--vermelho); border-color: rgba(240, 100, 100, .45); }
 .chip.conta-ensaio { color: var(--azul); border-color: rgba(90, 169, 255, .4); }
 .erro-msg { margin: 0; color: var(--vermelho); font-size: 12px; overflow-wrap: anywhere; }
 .tentar { align-self: flex-start; }

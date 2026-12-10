@@ -299,7 +299,7 @@ async function loadList(tab, { more = false } = {}) {
     for (const c of items) {
       let el = L.cards.get(c.id);
       if (!el) { el = createCard(tab); L.cards.set(c.id, el); }
-      updateCard(el, c);
+      showCard(el, c);
     }
     place(tab);
     L.stale = false;
@@ -338,7 +338,17 @@ function refreshStateSoon() {
 }
 
 function repaintCards() {
-  for (const L of Object.values(lists)) for (const el of L.cards.values()) if (el._c) updateCard(el, el._c);
+  for (const L of Object.values(lists)) for (const el of L.cards.values()) if (el._c) showCard(el, el._c);
+}
+
+function showCard(el, c) {  // cada card no seu try: um vídeo com um dado estranho não apaga a lista inteira
+  try {
+    updateCard(el, c);
+  } catch (e) {
+    console.error(e);
+    el._key = null;  // a próxima atualização tenta de novo
+    put(el._refs.info, h("p", { class: "erro-msg", text: `não deu para mostrar este vídeo: ${e.message}` }));
+  }
 }
 
 function setProgress(id, pct) {
@@ -610,7 +620,10 @@ async function publishNow(c, ev) {
   const b = ev.currentTarget;
   b.textContent = "Publicando…";
   const ok = await act(b, `/api/videos/${c.id}/publish-now`, null, "Publicação concluída");
-  if (!ok) b.textContent = "Publicar agora";
+  if (ok) return;
+  b.textContent = "Publicar agora";
+  refreshListsSoon();  // 409 e 502 também mudam o vídeo: o aviso diz o que saiu, o que espera ou o erro
+  refreshStateSoon();
 }
 
 function publications(pubs) {
@@ -625,9 +638,14 @@ function pubLink(p) {
   if (!p.url) return p.status === "rascunho" ? h("span", { class: "suave", text: "na caixa de entrada do app" }) : null;
   if (/^https?:\/\//.test(p.url)) return h("a", { href: p.url, target: "_blank", rel: "noopener" }, "abrir");
   if (p.url.startsWith("file://")) {
-    return h("span", { class: "suave", title: decodeURI(p.url.slice(7)), text: "cópia do ensaio" });
+    return h("span", { class: "suave", title: filePath(p.url), text: "cópia do ensaio" });
   }
   return null;
+}
+
+function filePath(url) {  // file:///… vem codificado (Canal%20Dark); os gravados antes vinham crus, com % ou espaço
+  const raw = url.slice(7);
+  try { return decodeURIComponent(raw); } catch { return raw; }
 }
 
 // ---- detalhe --------------------------------------------------------------------------
@@ -665,8 +683,13 @@ async function openDetail(id) {
     after(await act(ev.currentTarget, `/api/videos/${id}/retry`, null, "Vai tentar de novo")) }, "Tentar de novo"));
   if (v.estado === "revisar") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) =>
     after(await act(ev.currentTarget, `/api/videos/${id}/approve`, null, "Aprovado")) }, "Aprovar"));
-  if (v.estado === "editado") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) =>
-    after(await act(ev.currentTarget, `/api/videos/${id}/publish-now`, null, "Publicação concluída")) }, "Publicar agora"));
+  if (v.estado === "editado") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) => {
+    if (!await act(ev.currentTarget, `/api/videos/${id}/publish-now`, null, "Publicação concluída")) {
+      refreshListsSoon();  // 409 e 502 também mudam o vídeo: o aviso diz o que saiu, o que espera ou o erro
+      refreshStateSoon();
+    }
+    $("#detalhe").close();  // o que está aberto ficou velho; o cartão mostra o vídeo como ficou
+  } }, "Publicar agora"));
   if (canDiscard(v)) buttons.append(h("button", { type: "button", class: "perigo", onclick: async (ev) =>
     after(await discard(v, ev.currentTarget)) }, "Descartar"));
   put($("#detalhe-corpo"), h("div", { class: "detalhe" },

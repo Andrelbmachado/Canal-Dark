@@ -52,6 +52,30 @@ def test_plist_without_ensaio_publishes_for_real(tmp_path):
     assert _plist(tmp_path, 8001, False)["ProgramArguments"][1:] == ["run", "--porta", "8001"]
 
 
+def test_plist_lets_a_stop_finish_the_upload_under_way(tmp_path):
+    # o launchd mata o processo ExitTimeOut segundos depois do SIGTERM: a parada espera até UPLOAD_GRACE um envio em
+    # andamento terminar (cortado, ele sairia de novo na volta); e uma plataforma que não sobe é religada a cada minuto
+    from canaldark.pipeline import STOP_TIMEOUT
+    from canaldark.publish.stage import UPLOAD_GRACE
+
+    data = _plist(tmp_path, 8001, False)
+    assert (data["ExitTimeOut"], data["ThrottleInterval"]) == (180, 60)
+    assert data["ExitTimeOut"] > STOP_TIMEOUT + UPLOAD_GRACE + 30
+
+
+def test_stop_and_running_ask_launchctl():
+    from canaldark import service
+
+    target = f"gui/{os.getuid()}/com.canaldark.plataforma"
+    run = FakeRun({"print": 113})  # "Could not find service"
+    assert service.running(run=run) is False
+    assert service.running(run=FakeRun()) is True
+    assert run.calls == [["launchctl", "print", target]]
+    run = FakeRun({"bootout": 3})
+    service.stop(run=run)  # sem serviço carregado: não falha
+    assert run.calls == [["launchctl", "bootout", target]]
+
+
 def test_plist_path_is_the_user_launch_agent(home):
     assert plist_path() == home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 

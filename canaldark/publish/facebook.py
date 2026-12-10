@@ -72,7 +72,8 @@ class FacebookUploader:
         self.account = account
         self.client = client
 
-    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False) -> PublishResult:
+    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False, *,
+                     on_sent=None) -> PublishResult:
         secret = load_secret("facebook", self.account)
         token, page = secret["token"], secret["page_id"]
         client = self.client or httpx.AsyncClient(timeout=120)
@@ -88,10 +89,13 @@ class FacebookUploader:
             _check(await client.post(f"{GRAPH}/{page}/video_reels", data={
                 "upload_phase": "finish", "video_id": video_id, "video_state": "PUBLISHED",
                 "description": description, "access_token": token}), self.account)
+            result = PublishResult(id_externo=video_id, url=f"https://www.facebook.com/reel/{video_id}")
+            if on_sent is not None:  # video_state=PUBLISHED: the Reel goes out on its own from here
+                await on_sent(result)
             await on_progress(70)
             await self._wait_ready(client, video_id, token)
             await on_progress(100)
-            return PublishResult(id_externo=video_id, url=f"https://www.facebook.com/reel/{video_id}")
+            return result
         finally:
             if self.client is None:
                 await client.aclose()
@@ -101,13 +105,16 @@ class FacebookUploader:
         while True:
             status = _check(await client.get(f"{GRAPH}/{video_id}", params={
                 "fields": "status", "access_token": token}), self.account).get("status") or {}
-            publishing = status.get("publishing_phase") or {}
-            # the docs spell the finished phase both "complete" and "completed"
-            if status.get("video_status") == "ready" or publishing.get("status") in ("complete", "completed"):
-                return
-            failure = _failure(status)
+            failure = _failure(status)  # first: a failed phase wins over a "ready" video_status
             if failure:
                 raise RuntimeError(f"o Facebook não processou o vídeo: {failure}")
+            publishing = status.get("publishing_phase")
+            if publishing:  # the reel is out only when its publishing phase is
+                # the docs spell the finished phase both "complete" and "completed"
+                if publishing.get("status") in ("complete", "completed"):
+                    return
+            elif status.get("video_status") == "ready":
+                return
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"o Facebook demorou mais de {POLL_TIMEOUT // 60} min para processar o vídeo")
             await asyncio.sleep(POLL_EVERY)

@@ -26,7 +26,7 @@ from canaldark.edit.layout import FONT
 from canaldark.edit.styles import available_styles
 from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, State, Tone, VideoRow
 from canaldark.publish import stage as publish_stage
-from canaldark.publish.base import account_status
+from canaldark.publish.base import account_status, reconnect_command
 from canaldark.publish.schedule import next_slot
 from canaldark.rules import SP
 
@@ -48,8 +48,6 @@ REDO_FROM = (S.editado, S.revisar)
 RETRY_LABEL = {S.descoberto: "o download", S.baixado: "o envio ao Drive", S.separado: "a descida do Drive",
                S.pronto: "a edição", S.editado: "a publicação", S.publicado: "o arquivamento"}
 URL_SOURCES = ("youtube_canal", "tiktok_perfil", "instagram_perfil")
-AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
-             "tiktok": " --client-key … --client-secret …"}
 HTTP_PT = {"Not Found": "não encontrado", "Method Not Allowed": "método não permitido",
            "Internal Server Error": "erro interno"}
 
@@ -561,6 +559,8 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
     async def set_destinations(video_id: int, body: DestinationsBody):
         row = await must_get(video_id)
         chosen = [Destination(plataforma=d.plataforma, conta=d.conta.strip()) for d in body.destinos]
+        if not chosen:  # publish_worker would never take it, and the video would hold the channel's pack in editado
+            raise HTTPException(422, "escolha pelo menos uma rede ou descarte o vídeo")
         if any(not d.conta for d in chosen):
             raise HTTPException(422, "escolha uma conta para cada rede")
         networks = [d.plataforma for d in chosen]
@@ -569,16 +569,18 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         if row.estado in SENT:
             raise HTTPException(409, f"não dá para trocar os destinos de um vídeo em {row.estado.value}")
         await update_fields(ctx.db, row.id, destinos=json.dumps([d.model_dump() for d in chosen], ensure_ascii=False))
-        where = ", ".join(f"{d.plataforma}:{d.conta}" for d in chosen) or "nenhuma rede"
+        where = ", ".join(f"{d.plataforma}:{d.conta}" for d in chosen)
         return await changed(row, row.estado, "publicacao", f"destinos trocados: {where}")
 
     @app.post("/api/videos/{video_id}/publish-now")
     async def publish_now(video_id: int):
         await must_get(video_id)
-        try:
-            estado = await publish_stage.publish_now(ctx, video_id)
-        except publish_stage.PublishBlocked as e:
+        try:  # through the pipeline: a stop waits for an upload under way instead of cutting it with the request
+            estado = await pipeline.publish_now(video_id)
+        except publish_stage.PublishBlocked as e:  # it could not start, or the video stays editado (what waits)
             raise HTTPException(409, str(e)) from None
+        except publish_stage.PublishFailed as e:  # the video went to erro
+            raise HTTPException(502, str(e)) from None
         return {"ok": True, "estado": estado.value}
 
     # ---- sources -----------------------------------------------------------------------------
@@ -684,7 +686,7 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
             else:  # in a dry run an account without a token still "publishes" to dados/ensaio
                 status = "ensaio" if ctx.dry_run else "falta"
             out[platform].append({"conta": account, "status": status,
-                                  "comando": f"canaldark auth {platform} {account}{AUTH_ARGS[platform]}"})
+                                  "comando": reconnect_command(platform, account)})
         return out
 
     # ---- pause, resume ------------------------------------------------------------------------

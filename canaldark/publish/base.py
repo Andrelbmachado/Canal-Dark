@@ -8,6 +8,14 @@ from typing import Literal, Protocol
 import keyring
 
 SERVICE = "canaldark"
+# what `canaldark auth <network> <account>` also needs; "…" stands for the value the user fills in
+AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
+             "tiktok": " --client-key … --client-secret …"}
+
+
+def reconnect_command(platform: str, account: str) -> str:
+    """The command that connects platform:account again: the one the panel shows and the log asks to run."""
+    return f"canaldark auth {platform} {account}{AUTH_ARGS.get(platform, '')}"
 
 
 class AuthExpired(Exception):
@@ -23,11 +31,16 @@ class PublishResult:
     id_externo: str
     url: str
     status: Literal["publicado", "rascunho"] = "publicado"   # rascunho: TikTok inbox, the user posts from the app
+    motivo: str | None = None  # the network took the video with a catch the user must see (in Portuguese)
 
 
 class Uploader(Protocol):
     async def upload(self, video: Path, title: str, description: str, tags: list[str],
-                     on_progress: Callable[[float], Awaitable[None]], synthetic: bool = False) -> PublishResult: ...
+                     on_progress: Callable[[float], Awaitable[None]], synthetic: bool = False, *,
+                     on_sent: Callable[[PublishResult], Awaitable[None]] | None = None) -> PublishResult:
+        """Posts the video. `on_sent` is awaited once, the moment the network has accepted it (the post or draft
+        exists from then on), before any status check that follows: the caller records the destination there, so a
+        stop in the middle of those checks does not post the video again after the restart."""
 
 
 def load_secret(platform: str, account: str) -> dict:

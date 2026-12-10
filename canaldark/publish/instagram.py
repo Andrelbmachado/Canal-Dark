@@ -45,7 +45,8 @@ class InstagramUploader:
         self.tunnel = tunnel
         self.client = client
 
-    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False) -> PublishResult:
+    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False, *,
+                     on_sent=None) -> PublishResult:
         secret = load_secret("instagram", self.account)
         token, ig = secret["token"], secret["ig_user_id"]
         caption = description[:2200]
@@ -81,10 +82,20 @@ class InstagramUploader:
 
             media = _raise_for(await client.post(f"{GRAPH}/{ig}/media_publish", data={
                 "creation_id": container, "access_token": token}), self.account)["id"]
-            link = _raise_for(await client.get(f"{GRAPH}/{media}", params={
-                "fields": "permalink", "access_token": token}), self.account).get("permalink", "")
+            if on_sent is not None:  # the Reel is live from here on
+                await on_sent(PublishResult(id_externo=media, url=""))
             await on_progress(100)
-            return PublishResult(id_externo=media, url=link)
+            return PublishResult(id_externo=media, url=await self._permalink(client, media, token))
         finally:
             if self.client is None:
                 await client.aclose()
+
+    async def _permalink(self, client: httpx.AsyncClient, media: str, token: str) -> str:
+        """The Reel's link, or "" when Instagram does not give it: the post went out all the same, and failing here
+        would only make the retry post it again."""
+        try:
+            data = _raise_for(await client.get(f"{GRAPH}/{media}", params={
+                "fields": "permalink", "access_token": token}), self.account)
+        except Exception:  # network, a refused token, a rate limit or a body that is not JSON: the post is out
+            return ""
+        return data.get("permalink", "") if isinstance(data, dict) else ""
