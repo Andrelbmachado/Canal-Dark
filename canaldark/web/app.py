@@ -1,131 +1,340 @@
-"""Local web panel: REST API, realtime WebSocket and the static three-column page."""
+"""Local web panel: REST API, realtime WebSocket and the static page with the three tabs."""
 import asyncio
 import json
-import re
 import shutil
+import time
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
-from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from canaldark.chat.bridge import ChatBridge
-from canaldark.config import load_channels
-from canaldark.db import InvalidTransition, claim, get_video, transition, update_fields
-from canaldark.models import State, VideoRow
-from canaldark.publish.stage import publish_guarded
-from canaldark.rules import SP, publish_allowed
+from canaldark.capture.stage import STOCK_STATES
+from canaldark.capture.trends import cached_terms
+from canaldark.config import replace_sources
+from canaldark.context import Ctx
+from canaldark.db import TAB_OF_QUEUE, TAB_STATES, WORKING, InvalidTransition, count_states, get_video, transition, \
+    update_fields
+from canaldark.drive import CAPTADOS, pasta
+from canaldark.edit.layout import FONT
+from canaldark.edit.styles import available_styles
+from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, State, Tone, VideoRow
+from canaldark.publish import stage as publish_stage
+from canaldark.publish.base import account_status
+from canaldark.publish.schedule import next_slot
+from canaldark.rules import SP
 
 STATIC = Path(__file__).parent / "static"
+TABS = ("captacao", "edicao", "publicacao")
+Tab = Literal["captacao", "edicao", "publicacao"]
 STAGE_LABEL = {"captacao": "captação", "edicao": "edição", "publicacao": "publicação"}
+NO_CACHE = {"Cache-Control": "no-cache"}  # on the Mac the browser kept serving stale panel files
+DRIVE_TIMEOUT = 2.0  # /api/state never waits longer than this for the Drive usage
+DRIVE_CACHE_SECONDS = 60.0
+MAX_HEADLINE = 120
 
-STAGE_WHERE = {
-    "captacao": "1 = 1",
-    "edicao": "estado IN ('baixado','editando','editado','revisar','publicando','publicado')"
-              " OR (estado = 'erro' AND etapa_erro IN ('edicao','publicacao'))",
-    "publicacao": "estado IN ('editado','publicando','publicado') OR (estado = 'erro' AND etapa_erro = 'publicacao')",
-}
-ORDER = {"captacao": 0, "edicao": 1, "publicacao": 2}
-RUNNING = {"captacao": State.baixando, "edicao": State.editando, "publicacao": State.publicando}
-QUEUED = {"captacao": State.descoberto, "edicao": State.baixado, "publicacao": State.editado}
-RETRY_TO = {"captacao": State.descoberto, "edicao": State.baixado, "publicacao": State.editado}
-
-
-def card_status(row: VideoRow, stage: str) -> str:
-    if row.estado == State.erro:
-        return "erro" if row.etapa_erro == stage else "ok"
-    if row.estado == RUNNING[stage]:
-        return "andamento"
-    if row.estado == QUEUED[stage]:
-        return "fila"
-    if row.estado == State.revisar:
-        return "revisar" if stage == "edicao" else "ok"
-    return "ok"
-
-
-def headline(row: VideoRow) -> str | None:
-    if not row.pacote_json:
-        return None
-    return " ".join(json.loads(row.pacote_json).get("manchete", [])) or None
-
-
-def card(row: VideoRow, stage: str) -> dict:
-    status = card_status(row, stage)
-    final = Path(row.caminho_final) if row.caminho_final else None
-    return {
-        "id": row.id, "canal": row.canal, "titulo": row.titulo_origem, "fonte": row.fonte,
-        "manchete": headline(row), "formato": row.formato, "estado": row.estado.value, "status": status,
-        "done": status == "ok", "progresso": row.etapa_progresso if status == "andamento" else (100 if status == "ok" else 0),
-        "erro": row.erro if status in ("erro", "revisar") else None, "nota": row.nota,
-        "thumb": f"/media/{row.id}/thumb.jpg" if final and (final.parent / "thumb.jpg").exists() else None,
-        "atualizado_em": row.atualizado_em,
-    }
-
-
-class PauseBody(BaseModel):
-    channel: str | None = None
-    stage: str | None = None
-    until: datetime | None = None
-
-
-class ChatBody(BaseModel):
-    texto: str
-    liberar: list[str] = []
-
-
-class RedoBody(BaseModel):
-    campo: Literal["manchete", "roteiro", "formato"]
-    instrucao: str
-
-
-class SourceBody(BaseModel):
-    channel: str
-    url: str
-
-
-def source_entry(url: str) -> dict:
-    parts = urlsplit(url)
-    host = parts.netloc.lower()
-    if "youtube.com" in host:
-        cid = parse_qs(parts.query).get("channel_id", [None])[0]
-        if not cid and parts.path.startswith("/channel/"):
-            cid = parts.path.split("/")[2]
-        if not cid:
-            raise HTTPException(422, "para canal do YouTube use a URL com /channel/UC... ou ?channel_id=")
-        return {"tipo": "youtube_canal", "id": cid}
-    if "reddit.com" in host and parts.path.startswith("/r/"):
-        return {"tipo": "reddit", "sub": parts.path.split("/")[2]}
-    return {"tipo": "rss", "url": url}
-
-
-def append_source(path: Path, entry: dict) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if re.match(r"^fontes:\s*(#.*)?$", line)), None)
-    if start is None:
-        raise HTTPException(422, f"não achei a lista `fontes:` em {path.name}")
-    end, indent = start + 1, "  "
-    while end < len(lines) and (lines[end].startswith((" ", "\t")) or not lines[end].strip()):
-        m = re.match(r"^(\s*)- ", lines[end])
-        if m:
-            indent = m.group(1)
-        end += 1
-    while end > start + 1 and not lines[end - 1].strip():
-        end -= 1
-    first, *rest = entry.items()
-    block = [f"{indent}- {first[0]}: {json.dumps(first[1], ensure_ascii=False)}\n"]
-    block += [f"{indent}  {k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in rest]
-    if end and not lines[end - 1].endswith("\n"):
-        lines[end - 1] += "\n"
-    lines[end:end] = block
-    path.write_text("".join(lines), encoding="utf-8")
+S = State
+QUEUES = (S.descoberto, S.baixado, S.separado, S.pronto)
+EDITED = (S.revisar, S.editado, S.publicando, S.publicado, S.arquivando, S.arquivado)  # the final on disk is current
+LOCKED = (*WORKING, S.publicado, S.arquivado, S.descartado)  # style and text can no longer change
+SENT = (S.publicando, S.publicado, S.arquivando, S.arquivado, S.descartado)  # destinations can no longer change
+REDO_FROM = (S.editado, S.revisar)
+RETRY_LABEL = {S.descoberto: "o download", S.baixado: "o envio ao Drive", S.separado: "a descida do Drive",
+               S.pronto: "a edição", S.editado: "a publicação", S.publicado: "o arquivamento"}
+URL_SOURCES = ("youtube_canal", "tiktok_perfil", "instagram_perfil")
+AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
+             "tiktok": " --client-key … --client-secret …"}
+HTTP_PT = {"Not Found": "não encontrado", "Method Not Allowed": "método não permitido",
+           "Internal Server Error": "erro interno"}
 
 
 def _now() -> datetime:
     return datetime.now(SP)
+
+
+# ---- cards ------------------------------------------------------------------------
+
+
+def card_status(row: VideoRow, tab: str) -> str:
+    if row.estado in (S.erro, S.revisar):
+        return row.estado.value
+    if row.estado in WORKING:
+        return "andamento"
+    if row.estado == S.editado:  # done for the Edição tab, waiting for its slot in the Publicação tab
+        return "fila" if tab == "publicacao" else "ok"
+    return "fila" if row.estado in QUEUES else "ok"
+
+
+def _progress(row: VideoRow, status: str) -> float:
+    if status == "andamento":
+        return row.etapa_progresso
+    return 100 if status in ("ok", "revisar") else 0
+
+
+def _final_thumb(ctx: Ctx, video_id: int) -> Path:
+    return ctx.data / "capas" / f"{video_id}-final.jpg"
+
+
+def _file_url(video_id: int, name: str, path: str | Path | None) -> str | None:
+    """`/media/<id>/<name>` while the file exists; the mtime in the query makes a re-render a new URL."""
+    if not path:
+        return None
+    try:
+        stamp = Path(path).stat().st_mtime_ns
+    except OSError:
+        return None
+    return f"/media/{video_id}/{name}?v={stamp}"
+
+
+def _media(ctx: Ctx, row: VideoRow) -> dict:
+    # After "Refazer" the old final stays on disk until the new render: the preview goes back to the montage.
+    ready = row.estado in EDITED or (row.estado == S.erro and row.fila_erro in (S.editado, S.publicado))
+    capa = _file_url(row.id, "final.jpg", _final_thumb(ctx, row.id)) if ready else None
+    return {"capa": capa or _file_url(row.id, "origem.jpg", row.caminho_capa),
+            "video": _file_url(row.id, "final.mp4", row.caminho_final) if ready else None,
+            "local": _file_url(row.id, "local.mp4", row.caminho_local)}
+
+
+def _destinations(row: VideoRow, cfg: ChannelConfig | None) -> list[dict]:
+    if cfg is None:
+        return []
+    try:
+        return [d.model_dump() for d in publish_stage.destinations(row, cfg)]
+    except ValueError:  # malformed JSON: the publish stage sends the video to erro with the reason
+        return []
+
+
+def _with_caption(pub: dict, row: VideoRow, cfg: ChannelConfig | None) -> dict:
+    """A TikTok draft is posted from the phone: the card carries the caption and credits to paste there."""
+    if pub["plataforma"] == "tiktok" and pub["status"] == "rascunho" and cfg is not None:
+        return {**pub, "legenda": publish_stage.caption(row, cfg)}
+    return pub
+
+
+def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], slot: str | None) -> dict:
+    status = card_status(row, tab)
+    cfg = ctx.cfgs.get(row.canal)
+    return {
+        "id": row.id, "canal": row.canal, "titulo": row.titulo_origem, "manchete": row.manchete,
+        "autor": row.autor, "fonte": row.fonte, "autorizada": row.fonte_autorizada, "tom": row.tom,
+        "url_origem": row.url_origem, "duracao": row.duracao,
+        "estado": row.estado.value, "status": status, "progresso": _progress(row, status),
+        "erro": row.erro if row.estado == S.erro else None,
+        "fila_erro": row.fila_erro.value if row.fila_erro else None, "nota": row.nota,
+        "estilo": row.estilo, "pacote": row.pacote,
+        "destinos": _destinations(row, cfg),
+        "publicacoes": [_with_caption(p, row, cfg) for p in pubs],
+        "proximo_horario": slot,
+        **_media(ctx, row),
+    }
+
+
+async def _publications(ctx: Ctx, video_ids: list[int]) -> dict[int, list[dict]]:
+    if not video_ids:
+        return {}
+    marks = ", ".join("?" * len(video_ids))
+    async with ctx.db.execute(f"SELECT video_id, plataforma, conta, status, url, motivo, publicado_em "
+                              f"FROM publicacoes WHERE video_id IN ({marks}) ORDER BY id", video_ids) as cur:
+        rows = [dict(r) for r in await cur.fetchall()]
+    out: dict[int, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r.pop("video_id"), []).append(r)
+    return out
+
+
+async def cards(ctx: Ctx, rows: list[VideoRow], tab: str) -> list[dict]:
+    pubs = await _publications(ctx, [r.id for r in rows])
+    now = _now()
+    stats: dict[str, tuple[int, datetime | None]] = {}
+    out = []
+    for row in rows:
+        cfg = ctx.cfgs.get(row.canal)
+        slot = None
+        if row.estado == S.editado and cfg is not None:
+            if row.canal not in stats:  # the same numbers the publish worker uses to pick the slot
+                stats[row.canal] = await publish_stage._channel_stats(ctx.db, row.canal, now)
+            count, last = stats[row.canal]
+            when = next_slot(cfg, now, count, row.nota >= publish_stage.URGENT_SCORE, last)
+            slot = when.isoformat() if when else None
+        out.append(card(ctx, row, tab, pubs.get(row.id, []), slot))
+    return out
+
+
+def _stage_of(row: VideoRow) -> str:
+    if row.estado == S.erro:
+        return TAB_OF_QUEUE.get(row.fila_erro, "sistema")
+    return next((tab for tab in TABS if row.estado in TAB_STATES[tab]), "sistema")
+
+
+# ---- /api/state ---------------------------------------------------------------------
+
+
+class _DriveUsage:
+    """Drive usage for /api/state: waits at most DRIVE_TIMEOUT and keeps a reading for DRIVE_CACHE_SECONDS.
+
+    `rclone about` takes 1-2 s and retries for half a minute when it fails, so the reading runs in a task that
+    outlives a request that timed out: the next request gets its result instead of starting over."""
+
+    def __init__(self, ctx: Ctx):
+        self.ctx = ctx
+        self.value: dict | None = None
+        self.read_at: float | None = None
+        self.task: asyncio.Task | None = None
+
+    async def get(self) -> dict | None:
+        if self.read_at is not None and time.monotonic() - self.read_at < DRIVE_CACHE_SECONDS:
+            return self.value
+        if self.task is None:
+            self.task = asyncio.create_task(self._read())
+        try:
+            await asyncio.wait_for(asyncio.shield(self.task), DRIVE_TIMEOUT)
+        except TimeoutError:
+            return None
+        return self.value
+
+    async def _read(self) -> None:
+        try:
+            usage = await self.ctx.drive.uso()
+            value = None if usage is None else {"usado": usage.usado, "total": usage.total, "fracao": usage.fracao}
+        except Exception:  # rclone missing, offline or a bad answer: the meter just shows nothing
+            value = None
+        self.value, self.read_at, self.task = value, time.monotonic(), None
+
+    async def close(self) -> None:
+        if self.task is not None:
+            self.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.task
+
+
+async def _packs(ctx: Ctx) -> dict[str, dict | None]:
+    """Channel → its current pack ("Pacote N · X de total editados"), or None before the first pack."""
+    edited = [s.value for s in EDITED]
+    marks = ", ".join("?" * len(edited))
+    out: dict[str, dict | None] = {}
+    for channel in ctx.cfgs:
+        async with ctx.db.execute("SELECT MAX(pacote) FROM videos WHERE canal = ?", (channel,)) as cur:
+            (number,) = await cur.fetchone()
+        if number is None:
+            out[channel] = None
+            continue
+        async with ctx.db.execute(
+                f"SELECT SUM(estado != 'descartado'), SUM(estado IN ({marks}) OR (estado = 'erro' AND fila_erro IN "
+                f"('editado', 'publicado'))) FROM videos WHERE canal = ? AND pacote = ?",
+                (*edited, channel, number)) as cur:
+            total, done = await cur.fetchone()
+        out[channel] = {"numero": number, "feitos": done or 0, "total": total or 0}
+    return out
+
+
+# ---- request bodies --------------------------------------------------------------------
+
+
+class StyleBody(BaseModel):
+    estilo: str
+
+
+class TextBody(BaseModel):
+    manchete: str
+
+
+class DestinationsBody(BaseModel):
+    destinos: list[Destination]
+
+
+class NewSource(SourceSpec):
+    channel: str
+
+
+class SourcePatch(BaseModel):
+    channel: str
+    index: int
+    tom: Tone | None = None
+    autorizado: bool | None = None
+    mover_para: str | None = None
+
+
+class PauseBody(BaseModel):
+    channel: str | None = None
+    stage: Tab | None = None
+    until: datetime | None = None
+
+
+def _validation_message(errors: list[dict]) -> str:
+    """The first validation error, in Portuguese (pydantic writes them in English)."""
+    if not errors:
+        return "pedido inválido"
+    err = errors[0]
+    where = ".".join(str(p) for p in err.get("loc", ()) if p not in ("body", "query", "path"))
+    kind, info = err.get("type", ""), err.get("ctx") or {}
+    if kind == "missing":
+        msg = "campo obrigatório"
+    elif kind == "value_error" and "error" in info:  # our own validators already speak Portuguese
+        msg = str(info["error"])
+    elif kind == "literal_error":
+        msg = f"valor inválido; use {info.get('expected', '')}".replace(" or ", " ou ")
+    elif kind in ("greater_than_equal", "greater_than"):
+        msg = f"precisa ser no mínimo {info.get('ge', info.get('gt'))}"
+    elif kind in ("less_than_equal", "less_than"):
+        msg = f"precisa ser no máximo {info.get('le', info.get('lt'))}"
+    elif kind.startswith("int"):
+        msg = "precisa ser um número inteiro"
+    elif kind.startswith("bool"):
+        msg = "precisa ser verdadeiro ou falso"
+    elif kind.startswith(("datetime", "date", "time")):
+        msg = "data e hora inválidas"
+    elif kind.startswith("string"):
+        msg = "precisa ser texto"
+    elif kind == "list_type":
+        msg = "precisa ser uma lista"
+    elif kind in ("dict_type", "model_type", "model_attributes_type"):
+        msg = "precisa ser um objeto"
+    elif kind == "json_invalid":
+        msg = "JSON inválido"
+    else:
+        msg = "valor inválido"
+    return f"{where}: {msg}" if where else msg
+
+
+def _scope(channel: str | None, stage: str | None) -> str:
+    if channel and stage:
+        return f"a {STAGE_LABEL[stage]} de {channel}"
+    if channel:
+        return f"o canal {channel}"
+    if stage:
+        return f"a {STAGE_LABEL[stage]} em todos os canais"
+    return "tudo"
+
+
+def _source_dict(index: int, spec: SourceSpec) -> dict:
+    return {"index": index, "tipo": spec.tipo, "url": spec.url, "busca": spec.busca, "tom": spec.tom,
+            "autorizado": spec.autorizado, "so_creative_commons": spec.so_creative_commons, "rotulo": spec.rotulo()}
+
+
+def _source_key(spec: SourceSpec) -> tuple[str, str]:
+    return spec.tipo, (spec.url or spec.busca or "").strip().rstrip("/").lower()
+
+
+def _clean_source(body: NewSource) -> SourceSpec:
+    """Keeps only the field the source type reads, trimmed; a profile or channel needs the full link."""
+    data = body.model_dump(exclude={"channel"})
+    if body.tipo in URL_SOURCES:
+        url = (body.url or "").strip()
+        if not url.startswith(("https://", "http://")):
+            raise HTTPException(422, "cole o link completo da fonte, começando com https://")
+        data.update(url=url, busca=None)
+    else:
+        data.update(busca=(body.busca or "").strip(), url=None)
+    return SourceSpec(**data)
+
+
+# ---- local-only guard ---------------------------------------------------------------------
 
 
 class LocalOnly:
@@ -146,224 +355,390 @@ class LocalOnly:
                     return
                 await send({"type": "http.response.start", "status": 403,
                             "headers": [(b"content-type", b"application/json")]})
-                await send({"type": "http.response.body", "body": b'{"detail":"acesso permitido s\xc3\xb3 pelo painel local"}'})
+                await send({"type": "http.response.body",
+                            "body": json.dumps({"detail": "acesso permitido só pelo painel local"},
+                                               ensure_ascii=False).encode()})
                 return
         await self.app(scope, receive, send)
 
 
-def load_channels_safe(path: Path) -> str | None:
-    import yaml
-
-    try:
-        return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("id")
-    except yaml.YAMLError:
-        return None
+class _NoCacheStatic(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
-def create_app(pipeline, port: int = 8000) -> FastAPI:
-    app = FastAPI(title="Canal Dark")
-    db, bus = pipeline.db, pipeline.bus
+# ---- the app ----------------------------------------------------------------------------------
+
+
+def create_app(pipeline, port: int = 8001) -> FastAPI:
+    """The panel for `pipeline` (pause, resume, is_paused, capture_now and its `ctx`), served on `port`."""
+    ctx: Ctx = pipeline.ctx
+    usage = _DriveUsage(ctx)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        await usage.close()
+
+    app = FastAPI(title="Canal Dark", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.pipeline = pipeline
-    background: set[asyncio.Task] = set()
-    bridge = ChatBridge(pipeline.data / "mcp.json", port)
-    chat_lock = asyncio.Lock()
 
-    def in_background(coro) -> None:
-        task = asyncio.create_task(coro)
-        background.add(task)
-        task.add_done_callback(background.discard)
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, exc: StarletteHTTPException):
+        detail = exc.detail if isinstance(exc.detail, str) else "erro"
+        return JSONResponse({"detail": HTTP_PT.get(detail, detail)}, status_code=exc.status_code,
+                            headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc: RequestValidationError):
+        return JSONResponse({"detail": _validation_message(list(exc.errors()))}, status_code=422)
+
+    @app.exception_handler(Exception)
+    async def crashed(request, exc: Exception):  # the server still logs the traceback
+        return JSONResponse({"detail": f"erro interno: {exc}"}, status_code=500)
 
     async def must_get(video_id: int) -> VideoRow:
-        row = await get_video(db, video_id)
+        row = await get_video(ctx.db, video_id)
         if row is None:
             raise HTTPException(404, "vídeo não encontrado")
         return row
 
-    async def moved(video_id: int, to: State, msg: str) -> dict:
+    def must_channel(channel: str) -> ChannelConfig:
+        cfg = ctx.cfgs.get(channel)
+        if cfg is None:
+            raise HTTPException(404, "canal não encontrado")
+        return cfg
+
+    async def changed(row: VideoRow, estado: State, stage: str, msg: str, level: str = "info") -> dict:
+        await ctx.bus.publish("video.estado", {"id": row.id, "estado": estado.value})
+        await ctx.bus.log(stage, f"[{row.canal}] {msg}", level, row.id)
+        return {"ok": True, "estado": estado.value}
+
+    async def moved(row: VideoRow, to: State, stage: str, msg: str) -> dict:
         try:
-            await transition(db, video_id, to)
-        except InvalidTransition as e:
-            raise HTTPException(409, str(e))
-        await bus.publish("video.estado", {"id": video_id, "estado": to.value})
-        await bus.log("sistema", msg, video_id=video_id)
-        return {"ok": True, "estado": to.value}
+            await transition(ctx.db, row.id, to)
+        except InvalidTransition as e:  # it changed state meanwhile (a worker picked it up)
+            raise HTTPException(409, str(e)) from None
+        return await changed(row, to, stage, msg)
+
+    async def redo(row: VideoRow, fields: dict, what: str) -> dict:
+        """Saves a new style or text; an edited video (or one whose render failed) goes back to pronto."""
+        if row.estado in LOCKED:
+            raise HTTPException(409, f"não dá para trocar {what} de um vídeo em {row.estado.value}")
+        await update_fields(ctx.db, row.id, **fields)
+        if row.estado in REDO_FROM or (row.estado == S.erro and row.fila_erro == S.pronto):
+            return await moved(row, S.pronto, "edicao", f"{what} trocado; o vídeo vai ser refeito")
+        return await changed(row, row.estado, "edicao", f"{what} trocado")
+
+    # ---- general state --------------------------------------------------------------------
 
     @app.get("/api/state")
     async def state():
+        now = _now()
+        pauses = [{"channel": c, "stage": s, "until": u.isoformat() if u else None}
+                  for (c, s), u in list(pipeline.paused.items()) if u is None or u > now]
+        stock = {channel: {"atual": await count_states(ctx.db, channel, STOCK_STATES), "max": cfg.estoque_max}
+                 for channel, cfg in ctx.cfgs.items()}
         return {
-            "canais": [{"id": c.id, "nome": c.nome} for c in pipeline.cfgs.values()],
-            "pausas": [{"channel": c, "stage": s, "until": u.isoformat() if u else None}
-                       for (c, s), u in pipeline.paused.items()],
-            "contas_pausadas": [f"{p}:{a}" for p, a in sorted(pipeline.paused_accounts)],
-            "ensaio": pipeline.dry_run,
+            "canais": [{"id": channel, "nome": cfg.nome, "texto_base": cfg.texto_base}
+                       for channel, cfg in ctx.cfgs.items()],
+            "ensaio": ctx.dry_run,
+            "pausas": pauses,
+            "etapas_pausadas": {stage: [c for c in ctx.cfgs if pipeline.is_paused(c, stage)] for stage in TABS},
+            "drive": {"tipo": ctx.plat.drive.tipo, "limite": ctx.plat.drive.limite_uso, "uso": await usage.get()},
+            "tendencias": cached_terms(ctx.plat.tendencias_geo),
+            "pacote_tamanho": ctx.plat.pacote,
+            "pacotes": await _packs(ctx),
+            "estoque": stock,
         }
 
+    # ---- videos ------------------------------------------------------------------------------
+
     @app.get("/api/videos")
-    async def videos(stage: str = Query(..., pattern="^(captacao|edicao|publicacao)$"), channel: str | None = None,
-                     before_id: int | None = None, limit: int = Query(30, ge=1, le=100)):
-        sql = f"SELECT * FROM videos WHERE ({STAGE_WHERE[stage]})"
-        params: list = []
-        if channel:
-            sql += " AND canal = ?"
+    async def videos(aba: Tab, channel: str | None = None, limit: int = Query(30, ge=1, le=100),
+                     before_id: int | None = None):
+        if channel is not None:
+            must_channel(channel)
+        states = [s.value for s in TAB_STATES[aba]]
+        queues = [q.value for q, tab in TAB_OF_QUEUE.items() if tab == aba]
+        where = (f"(estado IN ({', '.join('?' * len(states))}) OR "
+                 f"(estado = 'erro' AND fila_erro IN ({', '.join('?' * len(queues))})))")
+        params: list = [*states, *queues]
+        if channel is not None:
+            where += " AND canal = ?"
             params.append(channel)
-        if before_id:
-            sql += " AND id < ?"
+        if before_id is not None:
+            where += " AND id < ?"
             params.append(before_id)
-        async with db.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, limit)) as cur:
-            rows = await cur.fetchall()
-        return [card(VideoRow(**dict(r)), stage) for r in rows]
+        async with ctx.db.execute(f"SELECT * FROM videos WHERE {where} ORDER BY id DESC LIMIT ?",
+                                  (*params, limit)) as cur:
+            rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
+        return await cards(ctx, rows, aba)
 
     @app.get("/api/videos/{video_id}")
     async def detail(video_id: int):
         row = await must_get(video_id)
-        async with db.execute("SELECT plataforma, conta, url, publicado_em FROM publicacoes WHERE video_id = ?",
-                              (video_id,)) as cur:
-            pubs = [dict(r) for r in await cur.fetchall()]
-        data = row.model_dump(mode="json")
-        data["pacote"] = json.loads(row.pacote_json) if row.pacote_json else None
-        data["publicacoes"] = pubs
-        data["video"] = f"/media/{video_id}/final.mp4" if row.caminho_final else None
-        return data
-
-    @app.get("/media/{video_id}/{name}")
-    async def media(video_id: int, name: str):
-        row = await must_get(video_id)
-        if name not in ("final.mp4", "thumb.jpg") or not row.caminho_final:
-            raise HTTPException(404, "arquivo não encontrado")
-        path = Path(row.caminho_final).parent / name
-        if not path.exists():
-            raise HTTPException(404, "arquivo não encontrado")
-        return FileResponse(path)
+        (info,) = await cards(ctx, [row], _stage_of(row))
+        return {**row.model_dump(mode="json"), **info}
 
     @app.post("/api/videos/{video_id}/retry")
     async def retry(video_id: int):
         row = await must_get(video_id)
-        if row.estado != State.erro:
+        if row.estado != S.erro or row.fila_erro is None:
             raise HTTPException(409, "só dá para tentar de novo um vídeo com erro")
-        to = RETRY_TO.get(row.etapa_erro or "", State.descoberto)
-        if to == State.descoberto and not row.caminho_bruto and row.formato == "dialogo":
-            to = State.baixado
-        return await moved(video_id, to, f"tentando de novo a etapa de {STAGE_LABEL.get(row.etapa_erro, 'captação')}")
+        return await moved(row, row.fila_erro, TAB_OF_QUEUE.get(row.fila_erro, "sistema"),
+                           f"tentando de novo {RETRY_LABEL.get(row.fila_erro, row.fila_erro.value)}")
 
     @app.post("/api/videos/{video_id}/approve")
     async def approve(video_id: int):
         row = await must_get(video_id)
-        if row.estado != State.revisar:
-            raise HTTPException(409, "só dá para aprovar um vídeo em revisão")
-        await update_fields(db, video_id, aprovado=True)
-        return await moved(video_id, State.baixado, "aprovado pelo editor; vai para a renderização")
+        if row.estado != S.revisar:
+            raise HTTPException(409, "só dá para aprovar um vídeo em revisar")
+        return await moved(row, S.editado, "edicao", "aprovado; vai para a fila de publicação")
+
+    async def drop_files(row: VideoRow) -> list[str]:
+        """Deletes the video's local files, covers and Drive files; returns what could not be deleted."""
+        problems = []
+        local = Path(row.caminho_local) if row.caminho_local else None
+        paths = [local, local.with_suffix(".info.json") if local else None,
+                 Path(row.caminho_final) if row.caminho_final else None,
+                 Path(row.caminho_capa) if row.caminho_capa else None, _final_thumb(ctx, row.id)]
+        for path in filter(None, paths):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                problems.append(f"{path.name}: {e}")
+        shutil.rmtree(ctx.data / "editados" / str(row.id), ignore_errors=True)
+        gone = set()
+        for remoto in filter(None, (row.remoto_bruto, pasta(row.canal, CAPTADOS, f"{row.id}.info.json"))):
+            try:
+                await ctx.drive.apagar(remoto)
+                gone.add(remoto)
+            except Exception as e:
+                problems.append(f"{remoto} no Drive: {e}")
+        remote = {"remoto_bruto": None} if row.remoto_bruto in gone else {}
+        await update_fields(ctx.db, row.id, caminho_local=None, caminho_final=None, caminho_capa=None, **remote)
+        return problems
 
     @app.post("/api/videos/{video_id}/discard")
     async def discard(video_id: int):
         row = await must_get(video_id)
-        if row.estado not in (State.revisar, State.erro, State.editado, State.descoberto):
-            raise HTTPException(409, f"não dá para descartar um vídeo em {row.estado.value}")
-        await db.execute("DELETE FROM publicacoes WHERE video_id = ?", (video_id,))
-        await db.execute("DELETE FROM videos WHERE id = ?", (video_id,))
-        await db.commit()
-        for p in (row.caminho_final, row.caminho_bruto):
-            if p and Path(p).exists():
-                shutil.rmtree(Path(p).parent, ignore_errors=True) if p == row.caminho_final else Path(p).unlink()
-        await bus.publish("video.removido", {"id": video_id})
-        await bus.log("sistema", f"descartado: {row.titulo_origem}", video_id=video_id)
-        return {"ok": True}
+        try:
+            await transition(ctx.db, row.id, S.descartado)
+        except InvalidTransition:  # working states, publicado and arquivado keep everything
+            current = await get_video(ctx.db, row.id) or row
+            raise HTTPException(409, f"não dá para descartar um vídeo em {current.estado.value}") from None
+        problems = await drop_files(row)
+        result = await changed(row, S.descartado, _stage_of(row),
+                               f"descartado: {row.titulo_origem or row.fonte or row.url_origem}")
+        if problems:
+            await ctx.bus.log(_stage_of(row), f"[{row.canal}] não consegui apagar: {'; '.join(problems)}", "aviso",
+                              row.id)
+        return {**result, "avisos": problems}
+
+    @app.post("/api/videos/{video_id}/style")
+    async def set_style(video_id: int, body: StyleBody):
+        row = await must_get(video_id)
+        reasons = available_styles(ctx.styles, ctx.memes, ctx.root / "memes")
+        if body.estilo not in reasons:
+            raise HTTPException(422, f"estilo desconhecido: {body.estilo}")
+        if reasons[body.estilo]:
+            raise HTTPException(422, f"o estilo {ctx.styles[body.estilo].rotulo} está indisponível: "
+                                     f"{reasons[body.estilo]}")
+        return await redo(row, {"estilo": body.estilo}, "o estilo")
+
+    @app.post("/api/videos/{video_id}/text")
+    async def set_text(video_id: int, body: TextBody):
+        row = await must_get(video_id)
+        text = " ".join(body.manchete.split())
+        if not 1 <= len(text) <= MAX_HEADLINE:
+            raise HTTPException(422, f"o texto precisa ter de 1 a {MAX_HEADLINE} caracteres")
+        return await redo(row, {"manchete": text}, "o texto")
+
+    @app.post("/api/videos/{video_id}/destinations")
+    async def set_destinations(video_id: int, body: DestinationsBody):
+        row = await must_get(video_id)
+        chosen = [Destination(plataforma=d.plataforma, conta=d.conta.strip()) for d in body.destinos]
+        if any(not d.conta for d in chosen):
+            raise HTTPException(422, "escolha uma conta para cada rede")
+        networks = [d.plataforma for d in chosen]
+        if len(set(networks)) != len(networks):
+            raise HTTPException(422, "cada rede pode aparecer só uma vez")
+        if row.estado in SENT:
+            raise HTTPException(409, f"não dá para trocar os destinos de um vídeo em {row.estado.value}")
+        await update_fields(ctx.db, row.id, destinos=json.dumps([d.model_dump() for d in chosen], ensure_ascii=False))
+        where = ", ".join(f"{d.plataforma}:{d.conta}" for d in chosen) or "nenhuma rede"
+        return await changed(row, row.estado, "publicacao", f"destinos trocados: {where}")
 
     @app.post("/api/videos/{video_id}/publish-now")
     async def publish_now(video_id: int):
-        row = await must_get(video_id)
-        if row.estado != State.editado:
-            raise HTTPException(409, "só dá para publicar agora um vídeo editado")
-        if not publish_allowed(pipeline.cfgs[row.canal], _now()):
-            raise HTTPException(409, "publicação de política suspensa na janela do TSE (22 a 26/10/2026)")
-        claimed = await claim(db, State.editado, State.publicando, video_id=video_id)
-        if claimed is None:
-            raise HTTPException(409, "o vídeo já está sendo publicado")
-        in_background(publish_guarded(db, bus, pipeline.cfgs[row.canal], claimed, pipeline.get_uploader,
-                                      pipeline.paused_accounts))
-        return {"ok": True, "estado": "publicando"}
+        await must_get(video_id)
+        try:
+            estado = await publish_stage.publish_now(ctx, video_id)
+        except publish_stage.PublishBlocked as e:
+            raise HTTPException(409, str(e)) from None
+        return {"ok": True, "estado": estado.value}
 
-    @app.post("/api/videos/{video_id}/redo")
-    async def redo(video_id: int, body: RedoBody):
-        row = await must_get(video_id)
-        if row.estado not in (State.editado, State.revisar, State.erro):
-            raise HTTPException(409, f"não dá para refazer um vídeo em {row.estado.value}")
-        await update_fields(db, video_id, instrucao=f"Refazer {body.campo}: {body.instrucao}", pacote_json=None,
-                            aprovado=False)
-        return await moved(video_id, State.baixado, f"refazendo {body.campo}: {body.instrucao}")
+    # ---- sources -----------------------------------------------------------------------------
 
-    @app.get("/api/status")
-    async def status(channel: str | None = None):
-        sql, params = "SELECT canal, estado, COUNT(*) AS n FROM videos", []
-        if channel:
-            sql, params = sql + " WHERE canal = ?", [channel]
-        async with db.execute(sql + " GROUP BY canal, estado", params) as cur:
-            counts: dict = {}
-            for r in await cur.fetchall():
-                counts.setdefault(r["canal"], {})[r["estado"]] = r["n"]
-        async with db.execute("SELECT id, canal, titulo_origem, erro FROM videos WHERE estado IN ('erro','revisar')"
-                              + (" AND canal = ?" if channel else "") + " ORDER BY id DESC LIMIT 10", params) as cur:
-            pending = [dict(r) for r in await cur.fetchall()]
-        return {**(await state()), "por_estado": counts, "atencao": pending}
+    def save_sources(channel: str, fontes: list[SourceSpec]) -> ChannelConfig:
+        try:
+            cfg = replace_sources(ctx.root / "canais" / f"{channel}.yaml", fontes)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        except OSError as e:
+            raise HTTPException(500, f"não consegui gravar canais/{channel}.yaml: {e}") from None
+        ctx.cfgs[channel] = cfg
+        return cfg
+
+    def listed(cfg: ChannelConfig) -> list[dict]:
+        return [_source_dict(i, spec) for i, spec in enumerate(cfg.fontes)]
+
+    def source_at(cfg: ChannelConfig, index: int) -> SourceSpec:
+        if not 0 <= index < len(cfg.fontes):
+            raise HTTPException(404, "fonte não encontrada")
+        return cfg.fontes[index]
+
+    @app.get("/api/sources")
+    async def sources(channel: str):
+        return listed(must_channel(channel))
 
     @app.post("/api/sources")
-    async def add_source(body: SourceBody):
-        if body.channel not in pipeline.cfgs:
-            raise HTTPException(404, "canal não encontrado")
-        entry = source_entry(body.url)
-        folder = pipeline.root / "canais"
-        path = next((p for p in sorted(folder.glob("*.y*ml")) if load_channels_safe(p) == body.channel), None)
-        if path is None:
-            raise HTTPException(404, f"não achei o YAML do canal {body.channel}")
-        backup = path.read_text(encoding="utf-8")
-        append_source(path, entry)
+    async def add_source(body: NewSource):
+        cfg = must_channel(body.channel)
+        spec = _clean_source(body)
+        if any(_source_key(spec) == _source_key(f) for f in cfg.fontes):
+            raise HTTPException(422, "essa fonte já está no canal")
+        cfg = save_sources(body.channel, [*cfg.fontes, spec])
+        await ctx.bus.log("captacao", f"[{body.channel}] fonte adicionada: {spec.rotulo()}")
+        return listed(cfg)
+
+    @app.patch("/api/sources")
+    async def change_source(body: SourcePatch):
+        cfg = must_channel(body.channel)
+        spec = source_at(cfg, body.index)
+        updates = {k: v for k, v in (("tom", body.tom), ("autorizado", body.autorizado)) if v is not None}
+        if not updates and body.mover_para is None:
+            raise HTTPException(422, "nada para mudar: mande tom, autorizado ou mover_para")
+        spec = spec.model_copy(update=updates)
+        rest = [f for i, f in enumerate(cfg.fontes) if i != body.index]
+        if body.mover_para is None:
+            save_sources(body.channel, [*rest[:body.index], spec, *rest[body.index:]])
+            await ctx.bus.log("captacao", f"[{body.channel}] fonte alterada: {spec.rotulo()}")
+            return listed(ctx.cfgs[body.channel])
+        if body.mover_para == body.channel:
+            raise HTTPException(422, "a fonte já está nesse canal")
+        target = must_channel(body.mover_para)
+        target_file = ctx.root / "canais" / f"{body.mover_para}.yaml"
+        target_text = target_file.read_text(encoding="utf-8")
+        save_sources(body.mover_para, [*target.fontes, spec])
         try:
-            pipeline.cfgs[body.channel] = load_channels(folder)[body.channel]
-        except ValueError as e:
-            path.write_text(backup, encoding="utf-8")
-            raise HTTPException(422, str(e))
-        await bus.log("sistema", f"[{body.channel}] fonte adicionada: {entry}")
-        return {"ok": True, "fonte": entry}
+            save_sources(body.channel, rest)
+        except HTTPException:  # keep the source in one channel only: undo the copy
+            target_file.write_text(target_text, encoding="utf-8")
+            ctx.cfgs[body.mover_para] = target
+            raise
+        await ctx.bus.log("captacao", f"[{body.channel}] fonte {spec.rotulo()} movida para {body.mover_para}")
+        return listed(ctx.cfgs[body.channel])
 
-    @app.post("/api/chat", status_code=202)
-    async def chat(body: ChatBody):
-        await bus.publish("chat.mensagem", {"papel": "voce", "texto": body.texto})
+    @app.delete("/api/sources")
+    async def delete_source(channel: str, index: int):
+        cfg = must_channel(channel)
+        spec = source_at(cfg, index)
+        cfg = save_sources(channel, [f for i, f in enumerate(cfg.fontes) if i != index])
+        await ctx.bus.log("captacao", f"[{channel}] fonte removida: {spec.rotulo()}")
+        return listed(cfg)
 
-        async def run():
-            async with chat_lock:
-                async for msg in bridge.send(body.texto, body.liberar):
-                    await bus.publish("chat.mensagem", msg)
-        in_background(run())
-        return {"ok": True}
+    @app.post("/api/capture-now")
+    async def capture_now(channel: str):
+        must_channel(channel)
+        try:
+            return {"novos": await pipeline.capture_now(channel)}
+        except KeyError:
+            raise HTTPException(404, "canal não encontrado") from None
+
+    # ---- styles and accounts ------------------------------------------------------------------
+
+    @app.get("/api/styles")
+    async def styles():
+        reasons = available_styles(ctx.styles, ctx.memes, ctx.root / "memes")
+        return [{"nome": name, "rotulo": preset.rotulo, "tipo": preset.tipo, "disponivel": reasons.get(name) is None,
+                 "motivo": reasons.get(name)} for name, preset in ctx.styles.items()]
+
+    @app.get("/api/accounts")
+    async def accounts():
+        pairs: list[tuple[str, str]] = []  # every (network, account) of the channels, first seen first
+        for cfg in ctx.cfgs.values():
+            for platform, account in cfg.contas.items():
+                if (platform, account) not in pairs:
+                    pairs.append((platform, account))
+        keyring = await asyncio.to_thread(lambda: {pair: account_status(*pair) for pair in pairs})
+        out: dict[str, list[dict]] = {p: [] for p in PLATFORMS}
+        for platform, account in pairs:
+            if (platform, account) in ctx.paused_accounts:
+                status = "expirada"
+            elif keyring[(platform, account)] == "conectada":
+                status = "conectada"
+            else:  # in a dry run an account without a token still "publishes" to dados/ensaio
+                status = "ensaio" if ctx.dry_run else "falta"
+            out[platform].append({"conta": account, "status": status,
+                                  "comando": f"canaldark auth {platform} {account}{AUTH_ARGS[platform]}"})
+        return out
+
+    # ---- pause, resume ------------------------------------------------------------------------
 
     @app.post("/api/pause")
     async def pause(body: PauseBody):
+        if body.channel is not None:
+            must_channel(body.channel)
         until = None
-        if body.until:  # a time without timezone means Brasília time
+        if body.until is not None:  # a time without timezone means São Paulo time
             until = body.until.replace(tzinfo=SP) if body.until.tzinfo is None else body.until.astimezone(SP)
         pipeline.pause(body.channel, body.stage, until)
-        what = " ".join(x for x in [body.channel or "todos os canais", STAGE_LABEL.get(body.stage or "", "")] if x)
-        await bus.log("sistema", f"pausado: {what}" + (f" até {until:%d/%m %H:%M}" if until else ""))
+        await ctx.bus.log("sistema", f"pausado: {_scope(body.channel, body.stage)}"
+                                     + (f" até {until:%d/%m %H:%M}" if until else ""))
         return {"ok": True}
 
     @app.post("/api/resume")
     async def resume(body: PauseBody):
+        if body.channel is not None:
+            must_channel(body.channel)
         pipeline.resume(body.channel, body.stage)
-        await bus.log("sistema", f"retomado: {body.channel or 'todos os canais'} {STAGE_LABEL.get(body.stage or '', '')}".strip())
+        msg = f"retomado: {_scope(body.channel, body.stage)}"
+        if body.channel is None and body.stage is None and ctx.paused_accounts:
+            names = ", ".join(f"{p}:{a}" for p, a in sorted(ctx.paused_accounts))
+            ctx.paused_accounts.clear()  # "Retomar tudo" also tries the accounts whose token had expired
+            msg += f"; as contas {names} voltam a ser tentadas"
+        await ctx.bus.log("sistema", msg)
         return {"ok": True}
 
-    @app.post("/api/capture-now")
-    async def capture_now(channel: str, query: str | None = None):
-        if channel not in pipeline.cfgs:
-            raise HTTPException(404, "canal não encontrado")
-        return {"novos": await pipeline.capture_now(channel, query)}
+    # ---- files ------------------------------------------------------------------------------
+
+    @app.get("/media/{video_id}/{name}")
+    async def media(video_id: int, name: str):
+        row = await must_get(video_id)
+        path = {"final.mp4": row.caminho_final, "local.mp4": row.caminho_local, "origem.jpg": row.caminho_capa,
+                "final.jpg": _final_thumb(ctx, video_id)}.get(name)
+        if not path or not Path(path).is_file():
+            raise HTTPException(404, "arquivo não encontrado")
+        return FileResponse(path)
+
+    @app.get("/fonte.ttf")
+    async def font():
+        return FileResponse(FONT, media_type="font/ttf")
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
     @app.websocket("/ws")
     async def ws(socket: WebSocket):
-        await socket.accept()
-        sub = bus.subscribe()
+        sub = ctx.bus.subscribe()  # before accept: no event is lost between the two
 
         async def forward():
-            for item in await bus.recent_logs(200):
+            for item in await ctx.bus.recent_logs(200):
                 await socket.send_json(item)
             async for event in sub:
                 await socket.send_json(event)
@@ -373,8 +748,10 @@ def create_app(pipeline, port: int = 8000) -> FastAPI:
                 if (await socket.receive())["type"] == "websocket.disconnect":
                     return
 
-        tasks = [asyncio.create_task(forward()), asyncio.create_task(until_closed())]
+        tasks: list[asyncio.Task] = []
         try:
+            await socket.accept()
+            tasks = [asyncio.create_task(forward()), asyncio.create_task(until_closed())]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except (WebSocketDisconnect, RuntimeError):
             pass
@@ -384,6 +761,6 @@ def create_app(pipeline, port: int = 8000) -> FastAPI:
             await asyncio.gather(*tasks, return_exceptions=True)
             sub.close()
 
-    app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
+    app.mount("/static", _NoCacheStatic(directory=STATIC), name="static")
     app.add_middleware(LocalOnly, port=port)
     return app
