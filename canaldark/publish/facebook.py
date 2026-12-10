@@ -101,13 +101,16 @@ class FacebookUploader:
         while True:
             status = _check(await client.get(f"{GRAPH}/{video_id}", params={
                 "fields": "status", "access_token": token}), self.account).get("status") or {}
-            publishing = status.get("publishing_phase") or {}
-            # the docs spell the finished phase both "complete" and "completed"
-            if status.get("video_status") == "ready" or publishing.get("status") in ("complete", "completed"):
-                return
-            failure = _failure(status)
+            failure = _failure(status)  # first: a failed phase wins over a "ready" video_status
             if failure:
                 raise RuntimeError(f"o Facebook não processou o vídeo: {failure}")
+            publishing = status.get("publishing_phase")
+            if publishing:  # the reel is out only when its publishing phase is
+                # the docs spell the finished phase both "complete" and "completed"
+                if publishing.get("status") in ("complete", "completed"):
+                    return
+            elif status.get("video_status") == "ready":
+                return
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"o Facebook demorou mais de {POLL_TIMEOUT // 60} min para processar o vídeo")
             await asyncio.sleep(POLL_EVERY)

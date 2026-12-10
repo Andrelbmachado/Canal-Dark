@@ -110,6 +110,22 @@ async def test_publishing_phase_complete_also_finishes(video):
     assert res.id_externo == "V9" and len([r for r in seen if r.method == "GET"]) == 1
 
 
+async def test_failed_publishing_phase_wins_over_ready(video):
+    # o vídeo processou ("ready"), mas o Reel não foi publicado: é falha, não sucesso
+    statuses = iter([{"video_status": "ready",
+                      "publishing_phase": {"status": "error", "errors": [{"message": "Reel not eligible"}]}}])
+    with pytest.raises(RuntimeError, match="Reel not eligible"):
+        await _upload(graph_router(statuses, []), video)
+
+
+async def test_ready_waits_for_the_publishing_phase_to_complete(video):
+    statuses = iter([{"video_status": "ready", "publishing_phase": {"status": "in_progress"}},
+                     {"video_status": "ready", "publishing_phase": {"status": "complete"}}])
+    seen = []
+    res = await _upload(graph_router(statuses, seen), video)
+    assert res.id_externo == "V9" and len([r for r in seen if r.method == "GET"]) == 2
+
+
 @pytest.mark.parametrize("response", [
     httpx.Response(400, json={"error": {"code": 190, "message": "Error validating access token"}}),
     httpx.Response(401, json={"error": {"message": "Unauthorized"}}),
