@@ -105,7 +105,8 @@ async def test_rclone_commands(tmp_path):
         ["rclone", "copyto", "gdrive:CanalDark/politica/2-em-edicao/1.mp4", str(tmp_path / "pack/1.mp4")],
         ["rclone", "moveto", "gdrive:CanalDark/politica/1-captados/1.mp4",
          "gdrive:CanalDark/politica/2-em-edicao/1.mp4"],
-        ["rclone", "deletefile", "gdrive:CanalDark/politica/2-em-edicao/1.mp4"],
+        # sem a flag, o arquivo iria para a lixeira do Drive, que continua contando nos 15 GB por 30 dias
+        ["rclone", "deletefile", "--drive-use-trash=false", "gdrive:CanalDark/politica/2-em-edicao/1.mp4"],
     ]
 
 

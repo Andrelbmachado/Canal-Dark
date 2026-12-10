@@ -216,7 +216,8 @@ class RcloneDrive:
         return dest
 
     async def apagar(self, remoto: str) -> None:
-        await self._rclone("deletefile", self._target(remoto), ok=(0, *RCLONE_NOT_FOUND))
+        # Apaga de vez: na lixeira do Drive o arquivo continuaria contando nos 15 GB por 30 dias.
+        await self._rclone("deletefile", "--drive-use-trash=false", self._target(remoto), ok=(0, *RCLONE_NOT_FOUND))
 
     async def uso(self) -> DriveUsage:
         out = await self._rclone("about", self.remote, "--json")
