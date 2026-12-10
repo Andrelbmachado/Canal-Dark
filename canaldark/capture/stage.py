@@ -15,13 +15,60 @@ from canaldark.capture.sources import list_candidates, ytdlp_extractor
 from canaldark.capture.trends import trending_terms
 from canaldark.context import Ctx
 from canaldark.db import claim, count_states, get_video, insert_video, seen, transition, update_fields
-from canaldark.drive import CAPTADOS, pasta
+from canaldark.drive import CAPTADOS, PastaDrive, pasta
 from canaldark.models import Candidate, SourceSpec, State, VideoRow
 from canaldark.rules import SP
 
 S = State
 STOCK_STATES = (S.descoberto, S.baixando, S.baixado, S.enviando, S.no_drive)  # vídeos esperando na aba Captação
 IDLE_SLEEP = 3
+DISK_FLOOR_GB = 5  # com menos que isso livre no disco de dados/ (ou no da pasta do Drive local), a captação espera
+
+_disk_low: dict[Path, bool] = {}  # pasta de dados → o último ciclo achou o disco abaixo do piso
+
+
+def _existing(path: Path) -> Path:
+    """O caminho, ou a pasta mais próxima acima dele que já existe (dados/ pode ainda nem ter sido criada)."""
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def _free_bytes(ctx: Ctx) -> int | None:
+    """O espaço livre do disco de dados/ e, com o Drive numa pasta local, do disco dela (o menor dos dois)."""
+    folders = [ctx.data]
+    if isinstance(ctx.drive, PastaDrive):
+        folders.append(ctx.drive.root)
+    free = None
+    for folder in folders:
+        try:
+            space = shutil.disk_usage(_existing(Path(folder))).free
+        except OSError:
+            continue
+        free = space if free is None else min(free, space)
+    return free
+
+
+def _gb(size: int) -> str:
+    return f"{size / 10**9:.1f}".replace(".", ",")
+
+
+async def _disk_full(ctx: Ctx) -> bool:
+    """True com o disco abaixo de DISK_FLOOR_GB livres; avisa quando fica baixo e registra quando volta a ter espaço.
+
+    Sem conseguir ler o disco, a captação segue, como quando o Drive não diz o uso."""
+    free = _free_bytes(ctx)
+    if free is None:
+        return False
+    low = free < DISK_FLOOR_GB * 10**9
+    if low != _disk_low.get(ctx.data, False):
+        _disk_low[ctx.data] = low
+        if low:
+            await ctx.bus.log("captacao", f"pouco espaço no disco ({_gb(free)} GB livres): a captação espera até ter "
+                                          f"{DISK_FLOOR_GB} GB", "aviso")
+        else:
+            await ctx.bus.log("captacao", f"o disco voltou a ter espaço ({_gb(free)} GB livres): a captação continua")
+    return low
 
 
 async def _created_today(db, channel: str, now: datetime) -> int:
@@ -67,6 +114,8 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
     cfg = ctx.cfgs[channel]
     now = now or datetime.now(timezone.utc)
     trending = await _trends(trends_fn, ctx.plat.tendencias_geo)  # antes de qualquer espera
+    if await _disk_full(ctx):
+        return 0
     stock = await count_states(ctx.db, channel, STOCK_STATES)
     if stock >= cfg.estoque_max:
         await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos); "

@@ -4,6 +4,7 @@ import json
 import math
 import shutil
 import subprocess
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from canaldark.capture.download import DownloadFailed, DownloadResult
 from canaldark.capture.sources import SourceError
 from canaldark.capture.stage import capture_cycle, download_one, upload_one
 from canaldark.db import get_video, insert_video, update_fields
-from canaldark.drive import DriveError, DriveUsage
+from canaldark.drive import DriveError, DriveUsage, PastaDrive
 from canaldark.models import Candidate, State
 
 NOW = datetime.now(timezone.utc)
@@ -215,6 +216,54 @@ async def test_cycle_goes_on_when_drive_usage_fails(ctx):
     sub = ctx.bus.subscribe()
     assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 1
     assert any("rclone about falhou" in m for m in warnings(drain(sub)))
+
+
+DiskUsage = namedtuple("DiskUsage", "total used free")
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    """Disco falso: o teste escolhe quantos GB estão livres (por pasta, se quiser) e vê as pastas consultadas."""
+    state = {"free_gb": 100.0, "by_folder": {}, "asked": []}
+
+    def disk_usage(path):
+        path = Path(path)
+        state["asked"].append(path)
+        free_gb = next((gb for folder, gb in state["by_folder"].items() if path.is_relative_to(folder)),
+                       state["free_gb"])
+        free = int(free_gb * 10**9)
+        return DiskUsage(500 * 10**9, 500 * 10**9 - free, free)
+
+    monkeypatch.setattr(stage.shutil, "disk_usage", disk_usage)
+    return state
+
+
+async def test_low_disk_pauses_capture_with_one_warning(ctx, disk):
+    """Com a pasta local como Drive não há cota (o limite_uso nunca vale): o piso do disco protege o Mac."""
+    ctx.drive.usage = DriveUsage(10, None)
+    disk["free_gb"] = 2.0
+    calls = []
+    sub = ctx.bus.subscribe()
+    for _ in range(3):
+        assert await cycle(ctx, lister({"busca: teste": [cand(1)]}, calls)) == 0
+    assert calls == []  # nem lê as fontes
+    assert warnings(drain(sub)) == ["pouco espaço no disco (2,0 GB livres): a captação espera até ter 5 GB"]
+    assert any(ctx.data.is_relative_to(p) for p in disk["asked"])  # o disco onde fica dados/
+
+    disk["free_gb"] = 6.5  # André liberou espaço
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]}, calls)) == 1
+    infos = [e["data"]["msg"] for e in drain(sub) if e["type"] == "log" and e["data"]["level"] == "info"]
+    assert "o disco voltou a ter espaço (6,5 GB livres): a captação continua" in infos
+
+
+async def test_low_disk_under_the_local_drive_folder_pauses_capture(ctx, tmp_path, disk):
+    folder = tmp_path / "externo" / "CanalDark"
+    folder.mkdir(parents=True)
+    ctx.drive = PastaDrive(folder)  # pasta_local num outro disco
+    disk["by_folder"] = {tmp_path / "externo": 1.2}
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 0
+    disk["by_folder"] = {}
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 1
 
 
 async def test_cycle_survives_trends_failure(ctx):
