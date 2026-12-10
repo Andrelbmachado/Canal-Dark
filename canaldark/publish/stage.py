@@ -417,8 +417,8 @@ async def _warn_unconnected(ctx: Ctx, warned: set[str]) -> None:
                 how = f"até você conectar uma delas: {commands}"
             else:
                 how = "até você pôr as contas em `contas:` no YAML do canal e conectá-las com `canaldark auth`"
-            await ctx.bus.log("publicacao", f"[{channel}] nenhuma conta conectada: a publicação do canal fica em pausa "
-                                            f"{how}", "aviso")
+            await ctx.bus.log("publicacao", f"[{channel}] nenhuma conta conectada: a publicação do canal fica em "
+                                            f"pausa {how}", "aviso")
 
 
 async def publish_worker(ctx: Ctx) -> None:

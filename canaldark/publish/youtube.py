@@ -8,6 +8,7 @@ from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, load_
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 CHUNK = 8 * 1024 * 1024
 CATEGORY_GAMING, CATEGORY_NEWS = "20", "25"
+NO_ANGLES = str.maketrans({"<": "‹", ">": "›"})  # the API refuses < and > in the title and the description
 
 
 def authorize(account: str, client_secret: Path) -> None:
@@ -63,7 +64,8 @@ class YouTubeUploader:
     async def upload(self, video, title, description, tags, on_progress, synthetic=False) -> PublishResult:
         loop = asyncio.get_running_loop()
         body = {
-            "snippet": {"title": title[:100], "description": description[:5000],
+            "snippet": {"title": title.translate(NO_ANGLES)[:100],
+                        "description": description.translate(NO_ANGLES)[:5000],
                         "tags": [t.lstrip("#") for t in tags][:15], "categoryId": self.category,
                         "defaultLanguage": "pt-BR"},
             "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False,
