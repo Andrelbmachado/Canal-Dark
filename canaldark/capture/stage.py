@@ -48,6 +48,16 @@ async def _drive_full(ctx: Ctx, channel: str) -> bool:
     return False
 
 
+async def _trends(trends_fn: Callable[..., Awaitable[list[str]]], geo: str) -> list[str]:
+    """Os termos em alta; nunca lança. Roda em todo ciclo, mesmo quando a captação espera: é o que mantém em dia a
+    lista "Em alta agora" do painel (o cache do trending_terms segura a rede em uma busca por hora)."""
+    try:
+        async with httpx.AsyncClient() as client:
+            return await trends_fn(client, geo)
+    except Exception:
+        return []
+
+
 async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaitable[list[Candidate]]] | None = None,
                         trends_fn: Callable[..., Awaitable[list[str]]] | None = None,
                         now: datetime | None = None) -> int:
@@ -56,6 +66,7 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
     trends_fn = trends_fn or trending_terms
     cfg = ctx.cfgs[channel]
     now = now or datetime.now(timezone.utc)
+    trending = await _trends(trends_fn, ctx.plat.tendencias_geo)  # antes de qualquer espera
     stock = await count_states(ctx.db, channel, STOCK_STATES)
     if stock >= cfg.estoque_max:
         await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos); "
@@ -69,7 +80,6 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
         return 0
 
     found: list[tuple[SourceSpec, Candidate]] = []
-    trending: list[str] = []
     async with httpx.AsyncClient() as client:
         extract = ytdlp_extractor(cfg.cookies_navegador)
         for spec in cfg.fontes:
@@ -81,11 +91,6 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
             for c in listed:
                 if passes(c, banned=cfg.palavras_proibidas) and not await seen(ctx.db, c.url):
                     found.append((spec, c))
-        if found:
-            try:
-                trending = await trends_fn(client, ctx.plat.tendencias_geo)
-            except Exception:
-                trending = []
 
     ranked = sorted(((score(c, keywords=cfg.palavras_chave, trending=trending, authorized=spec.autorizado, now=now),
                       spec, c) for spec, c in found), key=lambda t: t[0], reverse=True)

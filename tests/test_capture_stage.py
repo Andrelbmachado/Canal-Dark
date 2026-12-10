@@ -12,7 +12,7 @@ import pytest
 import yt_dlp
 
 from canaldark.capture import download as dl
-from canaldark.capture import sources, stage
+from canaldark.capture import sources, stage, trends
 from canaldark.capture.download import DownloadFailed, DownloadResult
 from canaldark.capture.sources import SourceError
 from canaldark.capture.stage import capture_cycle, download_one, upload_one
@@ -115,7 +115,9 @@ async def test_cycle_skips_seen_and_failed_sources(ctx, cfg_factory):
     assert any("@Quebrado" in m and "o canal sumiu" in m for m in warnings(drain(sub)))
 
 
-async def test_nothing_new_means_no_trends_request(ctx):
+async def test_trends_are_refreshed_even_without_new_videos(ctx):
+    """O painel mostra o cache das tendências: cada ciclo pede a lista, achando vídeo novo ou não (o cache do
+    trending_terms segura a rede em uma busca por hora)."""
     await insert_video(ctx.db, "teste", "https://www.youtube.com/shorts/v1", "visto antes")
     asked = []
 
@@ -124,7 +126,35 @@ async def test_nothing_new_means_no_trends_request(ctx):
         return []
 
     assert await cycle(ctx, lister({"busca: teste": [cand(1)]}), trends_fn) == 0
-    assert asked == []
+    assert asked == ["BR"]
+
+
+RSS = ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Em alta</title>'
+       "<item><title>Flamengo</title></item><item><title>Lula</title></item></channel></rss>")
+
+
+@pytest.mark.parametrize("why", ["estoque cheio", "limite do dia", "Drive cheio"])
+async def test_trends_are_refreshed_when_capture_waits(ctx, cfg_factory, monkeypatch, why):
+    """Com o estoque cheio (o normal depois de alguns dias: saem 3 ou 4 vídeos por dia, e são 48 ciclos), a lista
+    "Em alta agora no Brasil" do painel ficaria vazia depois de um reinício, ou velha."""
+    monkeypatch.setattr(trends, "_cache", {})
+    monkeypatch.setattr(trends, "_failed", {})
+    ctx.cfgs["teste"] = cfg_factory(estoque_max=1 if why == "estoque cheio" else 60,
+                                    captar_por_dia=1 if why == "limite do dia" else 20)
+    await insert_video(ctx.db, "teste", "https://x.com/1", "a", estado=State.no_drive)
+    if why == "Drive cheio":
+        ctx.drive.usage = DriveUsage(95, 100)
+    asked = []
+
+    async def trends_fn(client, geo="BR", **kwargs):
+        asked.append(geo)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=RSS))) as rss:
+            return await trends.trending_terms(rss, geo, **kwargs)
+
+    calls = []
+    assert await cycle(ctx, lister({"busca: teste": [cand(2)]}, calls), trends_fn) == 0
+    assert calls == []  # a captação esperou: nem leu as fontes
+    assert asked == ["BR"] and trends.cached_terms("BR") == ["Flamengo", "Lula"]
 
 
 async def test_cycle_stops_when_stock_full(ctx, cfg_factory):
