@@ -258,6 +258,45 @@ async def test_karaoke_without_libass_renders_without_captions(ctx, clip, monkey
     assert warning["level"] == "aviso" and "ffmpeg-full" in warning["msg"] and "sem legenda" in warning["msg"]
 
 
+@pytest.fixture(scope="module")
+def hdr_clip(tmp_path_factory):
+    """Uma fonte marcada como HDR (BT.2020/PQ), como um Short gravado em HDR no iPhone."""
+    d = tmp_path_factory.mktemp("hdr")
+    _ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=2", "-f", "lavfi", "-i",
+        "sine=frequency=440:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-c:a", "aac", "-shortest",
+        d / "fonte.mp4")
+    return d
+
+
+@pytest.mark.parametrize("zscale", [True, False], ids=["ffmpeg-full", "sem-zscale"])
+async def test_hdr_source_is_converted_or_rendered_with_a_warning(ctx, hdr_clip, monkeypatch, zscale):
+    jobs = []
+
+    async def filters(*names):
+        return zscale or not {"zscale", "tonemap"} & set(names)
+
+    async def render(job, on_progress):
+        jobs.append(job)
+        job.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(hdr_clip / "fonte.mp4", job.out)
+        return job.out
+
+    monkeypatch.setattr(stage, "has_filters", filters)
+    monkeypatch.setattr(stage, "run_ffmpeg", render)
+    row = await _editing(ctx, hdr_clip, estilo="faixa_cima")
+    sub = ctx.bus.subscribe()
+    assert await edit_video(ctx, row) == State.editado  # sem o zscale, sai assim mesmo: as cores ficam lavadas
+    (job,) = jobs
+    assert ("zscale=" in job.cmd[job.cmd.index("-filter_complex") + 1]) == zscale
+    assert job.cmd[job.cmd.index("-color_trc") + 1] == "bt709"
+    warned = [e["data"] for e in _drain(sub) if e["type"] == "log" and "HDR" in e["data"]["msg"]]
+    if zscale:
+        assert warned == []
+    else:
+        assert len(warned) == 1 and warned[0]["level"] == "aviso" and "ffmpeg-full" in warned[0]["msg"]
+
+
 async def test_render_failure_goes_to_erro_with_queue(ctx, clip, monkeypatch):
     async def boom(job, on_progress):
         raise RenderError("o FFmpeg falhou: boom")

@@ -144,9 +144,89 @@ async def test_output_format_is_h264_aac_stereo_48k_30fps(clips, tmp_path):
     v = next(s for s in streams if s["codec_type"] == "video")
     a = next(s for s in streams if s["codec_type"] == "audio")
     assert (v["codec_name"], v["pix_fmt"], v["r_frame_rate"]) == ("h264", "yuv420p", "30/1")
+    assert (v.get("color_transfer"), v.get("color_primaries"), v.get("color_space")) == ("bt709",) * 3
     assert (a["codec_name"], a["sample_rate"], a["channels"]) == ("aac", "48000", 2)
     assert seen and seen[-1] == 100 and all(0 <= p <= 100 for p in seen)
     assert any(0 < p < 100 for p in seen)  # o painel vê o progresso durante o render, não só o fim
+
+
+def _color(path: Path) -> dict[str, str]:
+    """As marcas de cor do vídeo, como o player de cada rede as lê."""
+    return json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+         "stream=pix_fmt,color_transfer,color_primaries,color_space", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True).stdout)["streams"][0]
+
+
+@pytest.fixture(scope="module")
+def hdr_clips(tmp_path_factory):
+    """Clipes de 10 bits marcados como HDR: PQ (o HDR10) e HLG (o dos vídeos de iPhone)."""
+    d = tmp_path_factory.mktemp("hdr")
+    for name, trc in (("pq", "smpte2084"), ("hlg", "arib-std-b67")):
+        _ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=1", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=1", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+            "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc", "-c:a", "aac", "-shortest",
+            d / f"{name}.mp4")
+    return d
+
+
+@needs_ffmpeg
+async def test_hdr_source_is_not_tagged_hdr_in_the_output(hdr_clips, tmp_path):
+    # um H.264 de 8 bits com as marcas BT.2020/PQ da fonte: as faixas brancas iriam ao pico de brilho da tela
+    inp = StyleInputs(src=hdr_clips / "pq.mp4", info=await probe(hdr_clips / "pq.mp4"), text="Teste HDR",
+                      credit="@a", work=tmp_path / "work")
+    color = _color(await run_ffmpeg(prepare_job(STYLES["faixa_cima"], inp), _noop))
+    assert color.get("color_transfer") in ("bt709", None)
+    assert color.get("color_primaries") in ("bt709", None)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name,trc", [("pq", "smpte2084"), ("hlg", "arib-std-b67")])
+@pytest.mark.parametrize("tonemap", [True, False], ids=["convertido", "sem-zscale"])
+async def test_hdr_source_comes_out_as_sdr_bt709(name, trc, tonemap, hdr_clips, tmp_path):
+    from canaldark.edit.render import has_filters
+
+    if tonemap and not await has_filters("zscale", "tonemap"):
+        pytest.skip("este FFmpeg não tem o zscale e o tonemap")
+    src = hdr_clips / f"{name}.mp4"
+    info = await probe(src)
+    assert (info.color_transfer, info.color_primaries, info.hdr) == (trc, "bt2020", True)
+    inp = StyleInputs(src=src, info=info, text="Teste HDR", credit="@a", work=tmp_path / "work", tonemap=tonemap)
+    job = prepare_job(STYLES["faixa_cima"], inp)
+    assert ("zscale=" in job.cmd[job.cmd.index("-filter_complex") + 1]) == tonemap
+    out = await run_ffmpeg(job, _noop)
+    color = _color(out)
+    assert (color["color_transfer"], color["color_primaries"], color["color_space"]) == ("bt709",) * 3
+    assert color["pix_fmt"] == "yuv420p"
+    img = await _frame(out, tmp_path / "f.png", at=0.5)
+    assert _near(img.getpixel((540, 20)), (255, 255, 255), 8)  # a faixa continua branca, sem passar pela conversão
+
+
+@pytest.mark.parametrize("style", ["faixa_cima", "faixa_dupla", "comentario", "borrado", "karaoke"])
+def test_only_hdr_sources_are_tone_mapped(style, tmp_path):
+    pq = MediaInfo(640, 360, 3.0, True, color_transfer="smpte2084", color_primaries="bt2020",
+                   color_space="bt2020nc")
+    sdr = MediaInfo(640, 360, 3.0, True, color_transfer="bt709", color_primaries="bt709", color_space="bt709")
+    for info, tonemap, expected in ((pq, True, True), (pq, False, False), (sdr, True, False)):
+        inp = StyleInputs(src=tmp_path / "v.mp4", info=info, text="Texto", credit="@a", work=tmp_path / "w",
+                          tonemap=tonemap)
+        job = prepare_job(STYLES[style], inp)
+        graph = job.cmd[job.cmd.index("-filter_complex") + 1]
+        assert ("zscale=tin=smpte2084:pin=bt2020:min=bt2020nc:t=linear" in graph) == expected
+        assert ("tonemap=tonemap=hable" in graph) == expected
+        tags = job.cmd[job.cmd.index("-color_primaries"):job.cmd.index("-color_primaries") + 6]
+        assert tags == ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+
+
+def test_hdr_meme_clip_is_tone_mapped_too(tmp_path):
+    hlg = MediaInfo(1920, 1080, 4.0, True, color_transfer="arib-std-b67", color_primaries="bt2020",
+                    color_space="bt2020nc")
+    inp = StyleInputs(src=tmp_path / "v.mp4", info=MediaInfo(360, 640, 3.0, True), text="Texto", credit="@a",
+                      work=tmp_path / "work", capa=tmp_path / "capa.jpg", meme_clip=tmp_path / "meme.mp4",
+                      meme=MemeTemplate(nome="shrek", clipe="meme.mp4"), meme_info=hlg, tonemap=True)
+    Image.new("RGB", (480, 360), "red").save(tmp_path / "capa.jpg")
+    job = prepare_job(STYLES["meme_shrek"], inp)
+    assert "zscale=tin=arib-std-b67:pin=bt2020:min=bt2020nc" in job.cmd[job.cmd.index("-filter_complex") + 1]
 
 
 def _stream_durations(path: Path) -> dict[str, float]:

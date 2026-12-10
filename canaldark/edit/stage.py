@@ -7,8 +7,9 @@ from canaldark.context import Ctx
 from canaldark.db import claim, recent_styles, transition, update_fields
 from canaldark.edit.cards import drawable
 from canaldark.edit.layout import FONT
-from canaldark.edit.render import RenderError, extract_frame, has_filters, make_thumb, probe, run_ffmpeg
-from canaldark.edit.styles import FALLBACK_STYLE, StyleInputs, available_styles, choose_style, prepare_job
+from canaldark.edit.render import MediaInfo, RenderError, extract_frame, has_filters, make_thumb, probe, run_ffmpeg
+from canaldark.edit.styles import (FALLBACK_STYLE, TONEMAP_FILTERS, StyleInputs, available_styles, choose_style,
+                                   prepare_job)
 from canaldark.edit.transcribe import TranscribeUnavailable, transcribe
 from canaldark.manchete import headline_for
 from canaldark.models import ChannelConfig, State, StylePreset, VideoRow, WordTiming
@@ -72,6 +73,19 @@ async def _words(ctx: Ctx, row: VideoRow, src: Path) -> list[WordTiming]:
     return []
 
 
+async def _tonemap(ctx: Ctx, row: VideoRow, media: MediaInfo, what: str) -> bool:
+    """Se o vídeo que o render usa (`what`) é HDR e vira SDR. Sem os filtros, ele sai assim mesmo, marcado como BT.709,
+    com as cores lavadas e um aviso no log."""
+    if not media.hdr:
+        return False
+    if await has_filters(*TONEMAP_FILTERS):
+        return True
+    await ctx.bus.log("edicao", f"{what} é HDR, e o FFmpeg deste computador não tem os filtros zscale e tonemap para "
+                                "convertê-lo; o vídeo sai com as cores lavadas. Instale o ffmpeg-full (veja o README)",
+                      "aviso", row.id)
+    return False
+
+
 async def edit_video(ctx: Ctx, row: VideoRow, *, rng: random.Random | None = None) -> State:
     """Edita um vídeo que já está em `editando`; qualquer falha vira `erro` (fila `pronto`) e nunca relança."""
     try:
@@ -96,6 +110,10 @@ async def edit_video(ctx: Ctx, row: VideoRow, *, rng: random.Random | None = Non
             inp.meme_info = await probe(inp.meme_clip)
             capa = Path(row.caminho_capa) if row.caminho_capa else None
             inp.capa = capa if capa and capa.is_file() else await extract_frame(src, work / "capa.jpg")
+        if preset.tipo == "meme":  # o meme usa o vídeo do clipe; da fonte, só a capa
+            inp.tonemap = await _tonemap(ctx, row, inp.meme_info, f"o clipe memes/{inp.meme.clipe}")
+        else:
+            inp.tonemap = await _tonemap(ctx, row, inp.info, "a fonte")
         job = prepare_job(preset, inp)
 
         async def progress(pct: float) -> None:

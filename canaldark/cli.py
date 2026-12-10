@@ -119,11 +119,16 @@ async def _run(args) -> int:
         if _port_busy(port):
             return _error(f"a porta {port} já está em uso: feche o programa que a usa ou escolha outra com --porta")
         from canaldark.edit.render import has_filters
+        from canaldark.edit.styles import TONEMAP_FILTERS
         from canaldark.web.app import create_app
 
-        if not await has_filters("ass"):  # o `ffmpeg` comum do Homebrew, por exemplo fora do PATH do ffmpeg-full
+        # o `ffmpeg` comum do Homebrew (por exemplo, num terminal sem o PATH do ffmpeg-full) vem sem os dois
+        if not await has_filters("ass"):
             _warn("o FFmpeg deste computador não tem a libass: o karaokê sai sem legenda. Instale o ffmpeg-full "
                   "(veja o README)")
+        if not await has_filters(*TONEMAP_FILTERS):
+            _warn("o FFmpeg deste computador não tem os filtros zscale e tonemap: um vídeo HDR sai com as cores "
+                  "lavadas. Instale o ffmpeg-full (veja o README)")
         pipeline = Pipeline(ctx)
         server = _Server(uvicorn.Config(create_app(pipeline, port), host="127.0.0.1", port=port,
                                         log_level="warning", timeout_graceful_shutdown=3))

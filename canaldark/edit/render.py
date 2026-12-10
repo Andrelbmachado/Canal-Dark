@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 W, H, FPS = 1080, 1920, 30
+HDR_TRANSFERS = ("smpte2084", "arib-std-b67")  # PQ (o HDR10) e HLG (o dos vídeos HDR de iPhone)
 
 
 class RenderError(Exception):
@@ -18,6 +19,14 @@ class MediaInfo:
     height: int
     duration: float
     has_audio: bool
+    # as marcas de cor do vídeo, com os nomes do ffprobe ("" quando a fonte não diz)
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+
+    @property
+    def hdr(self) -> bool:
+        return self.color_transfer in HDR_TRANSFERS
 
 
 @dataclass
@@ -83,7 +92,8 @@ async def probe(path: Path) -> MediaInfo:
     if rot in (90, 270):
         w, h = h, w
     return MediaInfo(w, h, float(data.get("format", {}).get("duration", 0) or 0),
-                     any(s.get("codec_type") == "audio" for s in streams))
+                     any(s.get("codec_type") == "audio" for s in streams), v.get("color_transfer", ""),
+                     v.get("color_primaries", ""), v.get("color_space", ""))
 
 
 async def run_ffmpeg(job: RenderJob, on_progress: Callable[[float], Awaitable[None]]) -> Path:

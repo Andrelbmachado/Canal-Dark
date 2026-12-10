@@ -181,6 +181,20 @@ def test_run_warns_when_ffmpeg_has_no_libass(tmp_path, fake_web, monkeypatch, ca
         assert "o karaokê sai sem legenda" in err and "ffmpeg-full" in err
 
 
+@pytest.mark.parametrize("filters,warned", [({"overlay", "ass"}, True), ({"overlay", "ass", "zscale"}, True),
+                                            ({"overlay", "ass", "zscale", "tonemap"}, False)],
+                         ids=["sem-nenhum", "sem-tonemap", "ffmpeg-full"])
+def test_run_warns_when_ffmpeg_cannot_convert_hdr(tmp_path, fake_web, monkeypatch, capsys, filters, warned):
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", frozenset(filters))
+    assert cli.main(["run", "--raiz", str(make_root(tmp_path, free_port())), "--ensaio"]) == 0
+    err = capsys.readouterr().err
+    line = "aviso: o FFmpeg deste computador não tem os filtros zscale e tonemap: um vídeo HDR sai com as cores lavadas"
+    assert (line in err) == warned
+    assert "libass" not in err
+
+
 @pytest.mark.parametrize("drive,code", [("{tipo: rclone, remote: 'gdrive:'}", 1), ("{tipo: pasta}", 0)],
                          ids=["rclone", "pasta"])
 def test_run_with_the_rclone_drive_needs_rclone(tmp_path, fake_web, monkeypatch, capsys, drive, code):
