@@ -71,6 +71,22 @@ async def _disk_full(ctx: Ctx) -> bool:
     return low
 
 
+async def _failed_uploads(db, channel: str) -> int:
+    """Vídeos em erro que não chegaram ao Drive: o MP4 continua em dados/captados, esperando Tentar de novo."""
+    async with db.execute("SELECT COUNT(*) FROM videos WHERE canal = ? AND estado = ? AND fila_erro = ?",
+                          (channel, S.erro.value, S.baixado.value)) as cur:
+        return (await cur.fetchone())[0]
+
+
+async def stock_count(db, channel: str) -> int:
+    """O estoque do canal: os vídeos da aba Captação, mais os que falharam no envio ao Drive.
+
+    Sem estes, um Drive quebrado por dias faria a captação baixar captar_por_dia vídeos por dia para o erro, cada um
+    com o arquivo no disco. Os que falharam no download não contam: não têm arquivo, e as recusas (não é Creative
+    Commons, longo demais) encheriam o estoque."""
+    return await count_states(db, channel, STOCK_STATES) + await _failed_uploads(db, channel)
+
+
 async def _created_today(db, channel: str, now: datetime) -> int:
     start = datetime.combine(now.astimezone(SP).date(), dtime(0), tzinfo=SP)
     since = start.astimezone(timezone.utc).isoformat(timespec="seconds")
@@ -116,9 +132,11 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
     trending = await _trends(trends_fn, ctx.plat.tendencias_geo)  # antes de qualquer espera
     if await _disk_full(ctx):
         return 0
-    stock = await count_states(ctx.db, channel, STOCK_STATES)
+    stock = await stock_count(ctx.db, channel)
     if stock >= cfg.estoque_max:
-        await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos); "
+        failed = await _failed_uploads(ctx.db, channel)
+        detail = f", {failed} com erro no envio ao Drive" if failed else ""
+        await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos{detail}); "
                                       "captação em espera")
         return 0
     if await _drive_full(ctx, channel):

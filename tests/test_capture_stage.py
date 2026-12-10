@@ -1,5 +1,6 @@
 """Testes da etapa de captação: ciclo de busca, download, envio ao Drive e os trabalhadores."""
 import asyncio
+import itertools
 import json
 import math
 import shutil
@@ -16,10 +17,12 @@ from canaldark.capture import download as dl
 from canaldark.capture import sources, stage, trends
 from canaldark.capture.download import DownloadFailed, DownloadResult
 from canaldark.capture.sources import SourceError
+from canaldark import db as db_mod
 from canaldark.capture.stage import capture_cycle, download_one, upload_one
-from canaldark.db import get_video, insert_video, update_fields
+from canaldark.db import claim, count_states, get_video, insert_video, update_fields
 from canaldark.drive import DriveError, DriveUsage, PastaDrive
 from canaldark.models import Candidate, State
+from tests.fakes.drive import FakeDrive
 
 NOW = datetime.now(timezone.utc)
 
@@ -643,6 +646,53 @@ async def test_upload_failure_goes_to_erro_baixado(ctx):
     assert after.fila_erro == State.baixado and "sem rede" in after.erro
     assert after.remoto_bruto == f"teste/1-captados/{row.id}.mp4"  # gravado antes de enviar
     assert Path(row.caminho_local).exists() and after.caminho_local == row.caminho_local
+
+
+class BrokenDrive(FakeDrive):
+    """O Drive recusa todo envio (token do rclone vencido, remote apagado); o uso ainda responde."""
+
+    async def enviar(self, local, pasta):
+        self.calls.append(("enviar", local, pasta))
+        raise DriveError("rclone moveto falhou (código 1) depois de 3 tentativa(s): couldn't fetch token")
+
+
+async def test_broken_drive_does_not_pile_up_videos_on_disk(ctx, cfg_factory, monkeypatch):
+    """Com todo envio ao Drive falhando por dias, os vídeos em erro antes do Drive (com o MP4 no disco) contam no
+    estoque: a captação para em estoque_max, em vez de baixar captar_por_dia vídeos por dia para o erro."""
+    ctx.cfgs["teste"] = cfg_factory(captar_por_dia=20, estoque_max=10)
+    ctx.drive = BrokenDrive()
+    monkeypatch.setattr(stage, "download", fake_download({}))
+    clock = {"now": NOW}
+    monkeypatch.setattr(db_mod, "now_iso", lambda: clock["now"].isoformat(timespec="seconds"))  # criado_em simulado
+    numbers = itertools.count()
+
+    async def list_fn(spec, **kwargs):  # uma busca movimentada: 30 vídeos novos a cada ciclo
+        return [cand(next(numbers)) for _ in range(30)]
+
+    sub = ctx.bus.subscribe()
+    day0 = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    for step in range(2 * 48):  # 2 dias, um ciclo a cada 30 min
+        clock["now"] = day0 + timedelta(minutes=30 * step)
+        await capture_cycle(ctx, "teste", list_fn=list_fn, trends_fn=no_trends, now=clock["now"])
+        while (row := await claim(ctx.db, State.descoberto, State.baixando)) is not None:
+            await download_one(ctx, row)
+        while (row := await claim(ctx.db, State.baixado, State.enviando)) is not None:
+            await upload_one(ctx, row)
+    assert await count_states(ctx.db, "teste", [State.erro]) == 10
+    assert len(list((ctx.data / "captados" / "teste").glob("*.mp4"))) == 10
+    full = [e["data"]["msg"] for e in drain(sub) if e["type"] == "log" and "estoque cheio" in e["data"]["msg"]]
+    assert full[-1] == ("[teste] estoque cheio (10 de 10 vídeos, 10 com erro no envio ao Drive); "
+                        "captação em espera")
+
+
+async def test_download_errors_do_not_count_as_stock(ctx, cfg_factory):
+    """Um vídeo recusado no download (não é Creative Commons, longo demais) não tem arquivo no disco: se contasse,
+    as recusas encheriam o estoque e a captação pararia de vez."""
+    ctx.cfgs["teste"] = cfg_factory(estoque_max=2)
+    for i in range(2):
+        await insert_video(ctx.db, "teste", f"https://x.com/{i}", "x", estado=State.erro, fila_erro=State.descoberto)
+    assert await stage.stock_count(ctx.db, "teste") == 0
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 1
 
 
 async def test_upload_resumes_after_crash_mid_move(ctx):
