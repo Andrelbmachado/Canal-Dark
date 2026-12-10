@@ -397,7 +397,13 @@ async def test_retry_later_cooldown_and_auth_expired_pause(ctx):
     assert await claim_due(ctx, now()) is None  # YouTube esperando e Instagram pausado
 
     ctx.cooldown[("youtube", "teste")] = datetime.now(timezone.utc) - timedelta(seconds=1)  # a espera acabou
-    # o vídeo já saiu e só a conta vencida falta: ela pausa só a si mesma, e o vídeo termina sem ela
+    # o YouTube sai; a conta vencida pausa só a si mesma e segura o vídeo por EXPIRED_GRACE, esperando a reconexão
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado
+    assert (len(ups["youtube"].calls), len(ups["instagram"].calls)) == (2, 1)
+    assert await claim_due(ctx, now()) is None
+    await ctx.db.execute("UPDATE publicacoes SET publicado_em = ? WHERE video_id = ?", (hours_ago(25), vid))
+    await ctx.db.commit()
+    # passadas as 24 h do primeiro post, o vídeo termina sem ela
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert (len(ups["youtube"].calls), len(ups["instagram"].calls)) == (2, 1)
     expired = f"conta expirada; reconecte com `{reconnect_command('instagram', 'teste')}`"
@@ -405,7 +411,7 @@ async def test_retry_later_cooldown_and_auth_expired_pause(ctx):
         "youtube": ("publicado", None), "instagram": ("pulado", expired), "facebook": ("publicado", None),
         "tiktok": ("publicado", None)}
 
-    ctx.paused_accounts.clear()  # o André reconectou e retomou: o próximo vídeo vai também para o Instagram
+    ctx.paused_accounts.clear()  # reconectou e clicou em Tentar de novo: o próximo vídeo vai também para o Instagram
     nxt = await seed(ctx, 1)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert len(ups["instagram"].calls) == 2
@@ -416,8 +422,9 @@ async def test_video_left_only_with_an_expired_account_finishes_without_a_slot(c
     uploaders(ctx)
     both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
     done = await seed(ctx, 0, nota=3, destinos=both)
+    # saiu no YouTube 25 h antes: a conta vencida já não o segura (EXPIRED_GRACE)
     await stage._record(ctx.db, done, Destination(plataforma="youtube", conta="teste"), status="publicado",
-                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=at(15, 9).isoformat())
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=at(15, 7).isoformat())
     fresh = await seed(ctx, 1, nota=5)
     ctx.paused_accounts.add(("tiktok", "teste"))
 
@@ -426,6 +433,74 @@ async def test_video_left_only_with_an_expired_account_finishes_without_a_slot(c
     assert await publish_video(ctx, r) == State.publicado
     assert await claim_due(ctx, at(16, 8)) is None  # o outro espera o horário, que continua livre
     assert (await claim_due(ctx, at(16, 9, 5))).id == fresh
+
+
+def hours_ago(hours: float) -> str:
+    """Um publicado_em de `hours` horas atrás no relógio de verdade, o mesmo que a publicação lê."""
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+async def went_out_on_youtube(ctx, *, hours: float, nota: float = 20.0) -> int:
+    """Vídeo editado para YouTube e TikTok que saiu no YouTube há `hours` horas; o token do TikTok venceu."""
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    vid = await seed(ctx, destinos=both, nota=nota)
+    await stage._record(ctx.db, vid, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=hours_ago(hours))
+    ctx.paused_accounts.add(("tiktok", "teste"))
+    return vid
+
+
+async def test_expired_account_holds_a_video_that_went_out_for_24_hours(ctx):
+    """Um token vencido (o app do Google em Testing perde o token a cada 7 dias; o do Instagram dura uns 60) segura
+    por EXPIRED_GRACE, contadas do primeiro post, o vídeo que já saiu em outra rede: dá tempo de reconectar e clicar
+    em Tentar de novo. Passado isso, o vídeo termina sem a conta, como antes."""
+    ups = uploaders(ctx)
+    vid = await went_out_on_youtube(ctx, hours=23)
+
+    assert await claim_due(ctx, now()) is None  # +23 h: espera a conta, com o destino pendente
+    assert set(await pubs(ctx, vid)) == {"youtube"} and (await get_video(ctx.db, vid)).estado == State.editado
+    async with ctx.db.execute("SELECT publicado_em FROM publicacoes WHERE video_id = ?", (vid,)) as cur:
+        (stamp,) = await cur.fetchone()
+    until = (datetime.fromisoformat(stamp) + timedelta(hours=24)).astimezone(SP)
+    with pytest.raises(PublishBlocked) as blocked:
+        await publish_now(ctx, vid)
+    assert str(blocked.value) == (f"espera: TikTok (teste): conta expirada; reconecte com "
+                                  f"`{reconnect_command('tiktok', 'teste')}` e clique em Tentar de novo no quadro "
+                                  f"Contas (o vídeo espera por ela até {until:%d/%m %H:%M})")
+
+    await stage._record(ctx.db, vid, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=hours_ago(24.02))
+    r = await claim_due(ctx, now())  # +24 h: termina sem a conta, como hoje
+    assert r.id == vid and await publish_video(ctx, r) == State.publicado
+    expired = f"conta expirada; reconecte com `{reconnect_command('tiktok', 'teste')}`"
+    assert {k: v[1:3] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": ("publicado", None),
+                                                                      "tiktok": ("pulado", expired)}
+    assert not any(u.calls for u in ups.values())
+
+
+async def test_expired_account_reconnected_inside_the_grace_gets_the_video(ctx):
+    ups = uploaders(ctx)
+    vid = await went_out_on_youtube(ctx, hours=23)
+    assert await claim_due(ctx, now()) is None
+
+    ctx.paused_accounts.discard(("tiktok", "teste"))  # canaldark auth e "Tentar de novo" no quadro Contas
+    r = await claim_due(ctx, now())
+    assert r.id == vid and await publish_video(ctx, r) == State.publicado
+    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "publicado", "tiktok": "publicado"}
+    assert (len(ups["youtube"].calls), len(ups["tiktok"].calls)) == (0, 1)
+
+
+async def test_token_that_expires_on_the_first_pass_holds_the_video(ctx):
+    # o vídeo sai agora no YouTube e o TikTok recusa o token: ele espera em editado em vez de terminar sem o TikTok
+    ups = uploaders(ctx, tiktok=[AuthExpired("token do TikTok recusado")])
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    vid = await seed(ctx, destinos=both)
+
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado
+    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "publicado"}
+    logged = [m for m in await log_messages(ctx) if m.startswith("TikTok (teste): token do TikTok recusado")]
+    assert logged and logged[0].endswith("e clique em Tentar de novo no quadro Contas")
+    assert await claim_due(ctx, now()) is None and len(ups["tiktok"].calls) == 1
 
 
 async def test_expired_account_waits_while_the_video_has_not_gone_out(ctx):
@@ -658,14 +733,15 @@ async def test_workers_publish_then_archive(ctx, monkeypatch):
 
 
 async def test_expired_account_pauses_only_itself_and_the_next_pack_starts(ctx, monkeypatch):
-    # o vídeo já saiu no YouTube e o token do TikTok venceu: só a conta para, e o canal ganha o pacote seguinte
+    # o vídeo saiu no YouTube há mais de 24 h (EXPIRED_GRACE) e o token do TikTok venceu: só a conta para, e o canal
+    # ganha o pacote seguinte
     monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
     monkeypatch.setattr(stage, "ARCHIVE_IDLE_SLEEP", 0.01)
     ups = uploaders(ctx)
     both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
     vid = await seed(ctx, destinos=both, pacote=1)
     await stage._record(ctx.db, vid, Destination(plataforma="youtube", conta="teste"), status="publicado",
-                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=now_iso())
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=hours_ago(25))
     ctx.paused_accounts.add(("tiktok", "teste"))
     waiting = [await insert_video(ctx.db, "teste", f"https://youtu.be/n{i}", "t", estado=State.no_drive)
                for i in range(2)]

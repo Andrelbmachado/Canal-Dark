@@ -26,6 +26,9 @@ from canaldark.rules import SP, publish_allowed
 LIMITS_24H = {"instagram": IG_DAILY_CAP, "facebook": FB_DAILY_CAP, "tiktok": TIKTOK_DAILY_CAP}  # per account
 YOUTUBE_DAILY = 90  # the upload quota belongs to the Google project, so it sums every YouTube account
 COOLDOWN_AFTER_LIMIT = timedelta(hours=1)
+# a video that went out waits this long, from its first post, for an account whose token expired: time to reconnect
+# and press "Tentar de novo" (an OAuth app in Testing loses its token every 7 days; Instagram's lasts about 60)
+EXPIRED_GRACE = timedelta(hours=24)
 URGENT_SCORE = 12.0
 IDLE_SLEEP = 15  # publishing follows the channel slots: no need to poll faster
 ARCHIVE_IDLE_SLEEP = 3
@@ -41,6 +44,7 @@ REEL_LENGTH = "o Facebook só aceita Reels de 3 a 90 s"
 ENSAIO_DAYS = 7  # dados/ensaio keeps what the dry run sent this long
 PRUNE_EVERY = 24 * 3600  # the publish worker prunes dados/ensaio when it starts and then once a day
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok"}
+RETRY_HINT = "e clique em Tentar de novo no quadro Contas"  # after the reconnect command, for an expired account
 _DESTINATIONS = TypeAdapter(list[Destination])
 
 
@@ -269,32 +273,63 @@ async def _channel_stats(db, channel: str, now: datetime) -> tuple[int, datetime
 
 
 def _expired(ctx: Ctx, dest: Destination) -> bool:
-    """The account's token expired: it waits for `canaldark auth` and "Retomar tudo", however long that takes."""
+    """The account's token expired: it waits for `canaldark auth` and its "Tentar de novo" in the Contas board."""
     return (dest.plataforma, dest.conta) in ctx.paused_accounts
 
 
-async def _left(ctx: Ctx, row: VideoRow, cfg: ChannelConfig) -> tuple[list[Destination], bool]:
-    """(the destinations still pending, whether the video already went out somewhere); ValueError on bad destinos."""
+async def _first_post(db, video_id: int) -> datetime | None:
+    """When the video first went out (its earliest posted row), or None while it went out nowhere.
+
+    A posted row without a readable time counts as long ago: the grace never holds a video for good."""
+    async with db.execute(f"SELECT publicado_em FROM publicacoes WHERE video_id = ? AND status IN ({_marks(POSTED)})",
+                          (video_id, *POSTED)) as cur:
+        stamps = [r[0] for r in await cur.fetchall()]
+    if not stamps:
+        return None
+    times = []
+    for stamp in stamps:
+        try:
+            when = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+        times.append(when if when.tzinfo else when.replace(tzinfo=timezone.utc))
+    return min(times)
+
+
+def _kept_until(first: datetime | None, now: datetime) -> datetime | None:
+    """Until when an expired account still holds a video that went out at `first`; None when it went out nowhere yet
+    (it waits however long it takes) or the grace is over (the video finishes without the account)."""
+    if first is None or now - first >= EXPIRED_GRACE:
+        return None
+    return first + EXPIRED_GRACE
+
+
+async def _left(ctx: Ctx, row: VideoRow, cfg: ChannelConfig) -> tuple[list[Destination], datetime | None]:
+    """(the destinations still pending, when the video first went out or None); ValueError on bad destinos."""
     dests = destinations(row, cfg)
     done = await _resolved(ctx.db, row.id)
-    return [d for d in dests if d.plataforma not in done], any(s in POSTED for s in done.values())
+    return [d for d in dests if d.plataforma not in done], await _first_post(ctx.db, row.id) if done else None
 
 
-def _only_skips_left(ctx: Ctx, pending: list[Destination], posted: bool,
-                     is_connected: Callable[[Destination], bool]) -> bool:
-    """The video went out and every destination left is an expired or disconnected account: publish_video skips them
-    and the video finishes, because an expired token pauses only its account, never the channel's next pack."""
-    return posted and all(not is_connected(d) or _expired(ctx, d) for d in pending)
+def _only_skips_left(ctx: Ctx, pending: list[Destination], first: datetime | None,
+                     is_connected: Callable[[Destination], bool], now: datetime) -> bool:
+    """The video went out and every destination left is a disconnected account, or an expired one past
+    EXPIRED_GRACE: publish_video skips them and the video finishes, so an expired token never holds the channel's
+    next pack for good. Inside the grace the video waits in editado for the reconnect."""
+    if first is None:
+        return False
+    over = now - first >= EXPIRED_GRACE
+    return all(not is_connected(d) or (over and _expired(ctx, d)) for d in pending)
 
 
 async def _finish_only(ctx: Ctx, row: VideoRow, cfg: ChannelConfig,
-                       is_connected: Callable[[Destination], bool]) -> bool:
+                       is_connected: Callable[[Destination], bool], now: datetime) -> bool:
     """Publishing the video now would post nothing, only settle it: it needs no slot of the channel."""
     try:
-        pending, posted = await _left(ctx, row, cfg)
+        pending, first = await _left(ctx, row, cfg)
     except ValueError:
         return False
-    return _only_skips_left(ctx, pending, posted, is_connected)
+    return _only_skips_left(ctx, pending, first, is_connected, now)
 
 
 async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
@@ -302,20 +337,25 @@ async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
     """None when publish_video can do something for the video now: post it to a connected, pending destination, or
     settle what is left once it went out; otherwise the reason."""
     try:
-        pending, posted = await _left(ctx, row, cfg)
+        pending, first = await _left(ctx, row, cfg)
     except ValueError:
         return None  # publish_video sends it to erro with the reason, where the panel shows it
-    if _only_skips_left(ctx, pending, posted, is_connected):
+    if _only_skips_left(ctx, pending, first, is_connected, now):
         return None  # also when everything resolved but the move to publicado was lost in a crash
     if not pending:
         return "o vídeo não tem nenhuma rede escolhida"
     live = [d for d in pending if is_connected(d)]
     if not live:
         return "nenhuma conta conectada para os destinos deste vídeo"
+    waits = []
     for d in live:
-        if not _blocked(ctx, d, now) and not await _limit_reached(ctx.db, d, now):
+        if _blocked(ctx, d, now):
+            waits.append(_held(ctx, d, _kept_until(first, now)))
+        elif await _limit_reached(ctx.db, d, now):
+            waits.append(f"{_label(d)}: limite de posts atingido")
+        else:
             return None
-    return "as contas deste vídeo estão no limite de posts, esperando ou com o token vencido; tente mais tarde"
+    return f"{'espera' if len(waits) == 1 else 'esperam'}: {'; '.join(waits)}"
 
 
 # ---- publishing -----------------------------------------------------------------
@@ -324,8 +364,8 @@ async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
 async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
     """The best edited video of a channel whose slot is due and that can go to at least one account now.
 
-    A video that went out and has only expired or disconnected accounts left comes first and needs no slot: it posts
-    nothing, it is only settled, and it would otherwise hold the channel's pack in editado."""
+    A video that went out and has only disconnected accounts, or expired ones past EXPIRED_GRACE, left comes first and
+    needs no slot: it posts nothing, it is only settled, and it would otherwise hold the channel's pack in editado."""
     is_connected = _connections(ctx)
     for channel in ctx.channels_for("publicacao"):
         cfg = ctx.cfgs.get(channel)
@@ -336,7 +376,7 @@ async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
             rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
         chosen = None
         for row in rows:
-            if await _finish_only(ctx, row, cfg, is_connected):
+            if await _finish_only(ctx, row, cfg, is_connected, now):
                 claimed = await claim(ctx.db, State.editado, State.publicando, video_id=row.id)
                 if claimed is not None:
                     return claimed
@@ -383,7 +423,7 @@ async def _hold(ctx: Ctx, dest: Destination, name: str, e: Exception, video_id: 
     key = (dest.plataforma, dest.conta)
     if isinstance(e, AuthExpired):
         ctx.paused_accounts.add(key)
-        msg = f"{name}: {e} — reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
+        msg = f"{name}: {e} — reconecte com `{reconnect_command(dest.plataforma, dest.conta)}` {RETRY_HINT}"
     else:
         ctx.cooldown[key] = datetime.now(timezone.utc) + COOLDOWN_AFTER_LIMIT
         msg = f"{name}: {e}; tento de novo em 1 h"
@@ -514,11 +554,14 @@ def _label(dest: Destination) -> str:
     return f"{NAMES.get(dest.plataforma, dest.plataforma)} ({dest.conta})"
 
 
-def _held(ctx: Ctx, dest: Destination) -> str:
-    """Why a blocked account waits: expired until reconnected, or resting after a network limit."""
+def _held(ctx: Ctx, dest: Destination, kept_until: datetime | None = None) -> str:
+    """Why a blocked account waits: expired until reconnected (holding the video until `kept_until`, when it went
+    out elsewhere), or resting after a network limit."""
     key = (dest.plataforma, dest.conta)
     if key in ctx.paused_accounts:
-        return f"{_label(dest)}: conta expirada; reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
+        held = f" (o vídeo espera por ela até {kept_until.astimezone(SP):%d/%m %H:%M})" if kept_until else ""
+        return (f"{_label(dest)}: conta expirada; reconecte com `{reconnect_command(dest.plataforma, dest.conta)}` "
+                f"{RETRY_HINT}{held}")
     until = ctx.cooldown.get(key)
     return f"{_label(dest)}: no limite da rede" + (f" até {until.astimezone(SP):%H:%M}" if until else "")
 
@@ -619,13 +662,16 @@ async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
         posted = True
         out.append(name)
 
-    if expired and posted and not waits:  # an expired token pauses only its account: the video finishes without it
+    clock = datetime.now(timezone.utc)
+    first = await _first_post(ctx.db, row.id) if expired else None
+    over = first is not None and clock - first >= EXPIRED_GRACE
+    if expired and posted and over and not waits:  # past the grace the video finishes without the expired accounts
         for dest in expired:
             motivo = f"conta expirada; reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
             await _record(ctx.db, row.id, dest, status="pulado", motivo=motivo)
             await ctx.bus.log("publicacao", f"{_label(dest)}: pulado, {motivo}", "aviso", row.id)
-    else:  # they wait: skipping now would leave a video that went out nowhere, or another network still waits
-        waits += [_held(ctx, d) for d in expired]
+    else:  # they wait: for the reconnect inside the grace, or because the video went out nowhere yet
+        waits += [_held(ctx, d, _kept_until(first, clock)) for d in expired]
     if not waits and not posted:  # every destination skipped: publicado would archive a video that went nowhere
         msg = (f"o vídeo não saiu em nenhuma rede ({'; '.join(skipped)}); troque os destinos na aba Publicação e "
                "clique em Tentar de novo")
