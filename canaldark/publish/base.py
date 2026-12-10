@@ -9,8 +9,9 @@ import keyring
 
 SERVICE = "canaldark"
 # what `canaldark auth <network> <account>` also needs; "…" stands for the value the user fills in
+# TikTok: no --client-secret here, the command asks for it hidden (a secret on argv lands in the shell history)
 AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
-             "tiktok": " --client-key … --client-secret …"}
+             "tiktok": " --client-key …"}
 
 
 def reconnect_command(platform: str, account: str) -> str:

@@ -484,7 +484,8 @@ async def test_accounts_status(ctx, client, vault, cfg_factory):
     commands = {p: [a["comando"] for a in accounts[p]] for p in PLATFORMS}
     assert commands["youtube"] == ["canaldark auth youtube teste", "canaldark auth youtube outro"]
     assert commands["tiktok"][0].startswith("canaldark auth tiktok teste --client-key ")
-    assert "--client-secret" in commands["tiktok"][0]
+    # o client secret é pedido na tela, escondido: no comando ele iria parar no histórico do terminal
+    assert "--client-secret" not in commands["tiktok"][0]
     assert commands["instagram"][0].startswith("canaldark auth instagram teste --ig-user-id ")
     assert commands["facebook"][0].startswith("canaldark auth facebook teste --page-id ")
 
