@@ -274,13 +274,63 @@ async def test_download_via_yt_dlp_writes_video_info_and_cover(tmp_path, monkeyp
     assert res.meta["duration"] == 33 and progress[-1] == 100
     opts, = calls
     assert opts["outtmpl"] == str(out / "7.%(ext)s")
-    assert opts["writeinfojson"] and opts["writethumbnail"] and opts["merge_output_format"] == "mp4"
+    assert opts["writethumbnail"] and opts["merge_output_format"] == "mp4"
+    assert not opts.get("writeinfojson")  # o info.json é o registro do crédito, sem o despejo do yt-dlp
+    assert json.loads(res.info.read_text()) == {"id": "abc", "title": "T", "duration": 33}
     assert {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"} in opts["postprocessors"]
     assert opts["cookiesfrombrowser"] == ("chrome",)
     accepts = opts["match_filter"]
     assert accepts({"id": "abc", "title": "T", "duration": 601}, incomplete=False)  # texto = motivo da recusa
     assert accepts({"duration": 600}, incomplete=False) is None
     assert accepts({}, incomplete=False) is None  # duração desconhecida passa
+
+
+async def test_info_json_keeps_only_the_credit_fields(tmp_path, monkeypatch):
+    """O info.json do yt-dlp leva os cookies do navegador, os cabeçalhos HTTP e os links assinados de cada formato, e
+    sobe para o Drive: só o registro do crédito pode ficar."""
+    full = {"id": "7300", "title": "Dança do gato", "uploader": "Ana", "uploader_id": "@ana", "channel": "Ana",
+            "license": "Creative Commons Attribution license (reuse allowed)", "duration": 20,
+            "webpage_url": "https://www.tiktok.com/@ana/video/7300", "uploader_url": "https://www.tiktok.com/@ana",
+            "upload_date": "20261201", "timestamp": 1764590400,
+            "cookies": "sessionid=SEGREDO; Domain=.tiktok.com; Path=/; Secure",
+            "http_headers": {"Cookie": "sessionid=SEGREDO", "User-Agent": "Mozilla/5.0"},
+            "url": "https://v16-webapp-prime.tiktok.com/video/abc.mp4?assinatura=1",
+            "formats": [{"format_id": "h264", "url": "https://v16-webapp-prime.tiktok.com/video/abc.mp4",
+                         "cookies": "sessionid=SEGREDO", "http_headers": {"Cookie": "sessionid=SEGREDO"}}]}
+    calls = []
+
+    class DumpingYDL:
+        """Grava o despejo completo do yt-dlp, como o writeinfojson faria, mesmo que a opção venha desligada."""
+        def __init__(self, opts):
+            self.opts = opts
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=True):
+            base = self.opts["outtmpl"].removesuffix(".%(ext)s")
+            Path(base + ".mp4").write_bytes(b"video")
+            Path(base + ".info.json").write_text(json.dumps(full), encoding="utf-8")
+            return {**full, "requested_downloads": [{"filepath": base + ".mp4", "http_headers": full["http_headers"]}]}
+
+    monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", DumpingYDL)
+    out = tmp_path / "captados"
+    res = await dl.download("https://www.tiktok.com/@ana/video/7300", out, recorder([]), "chrome", name="7")
+    text = res.info.read_text(encoding="utf-8")
+    assert "SEGREDO" not in text and "cookies" not in text and "http_headers" not in text
+    assert "v16-webapp-prime" not in text and "formats" not in text  # nem os links assinados (levam o IP)
+    record = json.loads(text)
+    assert (record["title"], record["uploader"], record["license"], record["webpage_url"]) == (
+        "Dança do gato", "Ana", "Creative Commons Attribution license (reuse allowed)",
+        "https://www.tiktok.com/@ana/video/7300")
+    assert (record["uploader_url"], record["upload_date"], record["timestamp"]) == (
+        "https://www.tiktok.com/@ana", "20261201", 1764590400)
+    assert not calls[0].get("writeinfojson")  # o despejo completo nem chega ao disco
+    assert sorted(p.name for p in out.iterdir()) == ["7.info.json", "7.mp4"]
 
 
 @pytest.mark.parametrize("sizes,expected", [
