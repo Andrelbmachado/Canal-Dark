@@ -207,6 +207,7 @@ button.chip { cursor: pointer; }
 .controles-card select, .controles-card input { width: 100%; min-width: 0; }
 .texto-form { display: flex; gap: 6px; min-width: 0; }
 .texto-form input { flex: 1; }
+.texto-form input.sujo { border-color: var(--amarelo); }  /* texto digitado e ainda não salvo */
 .texto-form button { flex: none; }
 .botoes { display: flex; flex-wrap: wrap; gap: 6px; }
 .botoes button { flex: 1 1 auto; }
