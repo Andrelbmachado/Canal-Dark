@@ -6,8 +6,12 @@ import time
 
 import pytest
 
+from canaldark import drive as drive_mod
 from canaldark.drive import Drive, DriveError, DriveUsage, PastaDrive, RcloneDrive, make_drive, run_process
 from canaldark.models import DriveConfig
+
+# Em toda chamada: nunca pedir senha no terminal, e só as nossas novas tentativas (as do rclone multiplicariam)
+FLAGS = ["--ask-password=false", "--retries", "1"]
 
 
 class FakeRunner:
@@ -101,11 +105,12 @@ async def test_rclone_commands(tmp_path):
     assert await d.mover("politica/1-captados/1.mp4", "politica/2-em-edicao/") == "politica/2-em-edicao/1.mp4"
     await d.apagar("politica/2-em-edicao/1.mp4")
     assert run.calls == [
-        ["rclone", "moveto", str(f), "gdrive:CanalDark/politica/1-captados/1.mp4"],
-        ["rclone", "copyto", "gdrive:CanalDark/politica/2-em-edicao/1.mp4", str(tmp_path / "pack/1.mp4")],
+        ["rclone", "moveto", str(f), "gdrive:CanalDark/politica/1-captados/1.mp4", *FLAGS],
+        ["rclone", "copyto", "gdrive:CanalDark/politica/2-em-edicao/1.mp4", str(tmp_path / "pack/1.mp4"), *FLAGS],
         ["rclone", "moveto", "gdrive:CanalDark/politica/1-captados/1.mp4",
-         "gdrive:CanalDark/politica/2-em-edicao/1.mp4"],
-        ["rclone", "deletefile", "gdrive:CanalDark/politica/2-em-edicao/1.mp4"],
+         "gdrive:CanalDark/politica/2-em-edicao/1.mp4", *FLAGS],
+        # sem a flag, o arquivo iria para a lixeira do Drive, que continua contando nos 15 GB por 30 dias
+        ["rclone", "deletefile", "--drive-use-trash=false", "gdrive:CanalDark/politica/2-em-edicao/1.mp4", *FLAGS],
     ]
 
 
@@ -138,7 +143,7 @@ async def test_rclone_apagar_ignores_missing(code):
 async def test_rclone_uso_parses_json():
     run = FakeRunner((0, '{"total": 100, "used": 25, "free": 75}', ""))
     assert (await rclone(run).uso()).fracao == 0.25
-    assert run.calls == [["rclone", "about", "gdrive:", "--json"]]
+    assert run.calls == [["rclone", "about", "gdrive:", "--json", *FLAGS]]
 
 
 async def test_rclone_uso_counts_gmail_and_photos_in_the_quota():
@@ -162,6 +167,80 @@ async def test_rclone_enviar_without_local_file_fails_before_running(tmp_path):
     with pytest.raises(DriveError, match="não encontrado"):
         await rclone(run).enviar(tmp_path / "nao.mp4", "a/1-captados")
     assert run.calls == []
+
+
+async def test_rclone_runs_with_stdin_closed(monkeypatch):
+    """Com o rclone.conf criptografado, um pedido de senha no terminal travaria a chamada para sempre: o stdin vem
+    fechado e o --ask-password=false faz o rclone falhar na hora."""
+    seen = []
+
+    class Proc:
+        returncode = 0
+
+        async def communicate(self):
+            return b'{"total": 100, "free": 40}', b""
+
+    async def fake_exec(*argv, **kwargs):
+        seen.append((argv, kwargs))
+        return Proc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert await RcloneDrive("gdrive:", "CanalDark").uso() == DriveUsage(60, 100)  # com o runner padrão
+    (argv, kwargs), = seen
+    assert list(argv) == ["rclone", "about", "gdrive:", "--json", *FLAGS]
+    assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
+
+
+class Hanging:
+    """Runner que nunca termina (um rclone travado); conta as chamadas."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+
+    async def __call__(self, argv):
+        self.calls.append(argv)
+        await asyncio.Event().wait()
+
+
+async def test_rclone_call_that_never_ends_times_out_and_is_retried(monkeypatch):
+    monkeypatch.setattr(drive_mod, "CALL_TIMEOUT", 0.05, raising=False)
+    run = Hanging()
+    with pytest.raises(DriveError, match=r"rclone about falhou \(não terminou em 0.05 s\) depois de 3 tentativa"):
+        await asyncio.wait_for(rclone(run).uso(), 3)
+    assert len(run.calls) == 3  # cada tentativa tem o seu limite; as novas tentativas continuam sendo as nossas
+
+
+async def test_transfers_get_a_longer_limit_than_small_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(drive_mod, "CALL_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(drive_mod, "TRANSFER_TIMEOUT", 5, raising=False)
+
+    async def slow(argv):  # 0,2 s: passa do limite das chamadas pequenas, não do limite de um vídeo
+        await asyncio.sleep(0.2)
+        return 0, '{"total": 100, "free": 40}', ""
+
+    d = rclone(slow, delays=(0,))
+    f = tmp_path / "1.mp4"
+    f.write_bytes(b"x")
+    assert await asyncio.wait_for(d.enviar(f, "a/1-captados"), 3) == "a/1-captados/1.mp4"
+    assert await asyncio.wait_for(d.baixar("a/2-em-edicao/1.mp4", tmp_path), 3) == tmp_path / "1.mp4"
+    assert await asyncio.wait_for(d.mover("a/1-captados/1.mp4", "a/2-em-edicao"), 3) == "a/2-em-edicao/1.mp4"
+    for small in (d.uso, lambda: d.apagar("a/1.mp4")):
+        with pytest.raises(DriveError, match="não terminou"):
+            await asyncio.wait_for(small(), 3)
+
+
+async def test_rclone_that_hangs_is_killed_at_the_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(drive_mod, "CALL_TIMEOUT", 1.0, raising=False)
+    pid_file = tmp_path / "pid"
+    code = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+
+    async def runner(argv):  # o runner padrão rodando um "rclone" que trava
+        return await run_process([sys.executable, "-c", code, str(pid_file)])
+
+    with pytest.raises(DriveError, match="não terminou"):
+        await asyncio.wait_for(rclone(runner, delays=(0,)).apagar("a/1.mp4"), 10)
+    with pytest.raises(ProcessLookupError):  # nenhum rclone fica para trás mexendo no Drive
+        os.kill(int(pid_file.read_text()), 0)
 
 
 def test_rclone_remote_needs_the_colon():

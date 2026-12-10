@@ -19,6 +19,9 @@ MAX_SECONDS = 600  # mais longo que isso (lives, episódios) nem baixa
 FORMAT = "bv*[height<=?1920][width<=?1920]+ba/b[height<=?1920][width<=?1920]/b"
 META_KEYS = ("id", "title", "duration", "uploader", "uploader_id", "channel", "license", "webpage_url", "width",
              "height", "timestamp", "view_count")
+# O <id>.info.json que sobe para o Drive é só o registro do crédito (título, canal, data e licença). O despejo do
+# yt-dlp nunca é gravado: ele leva os cookies do navegador, os cabeçalhos HTTP e os links assinados de cada formato.
+INFO_KEYS = (*META_KEYS, "upload_date", "uploader_url", "channel_url")
 HTTP_TIMEOUT = httpx.Timeout(30.0, read=120.0)
 FRAME_TIMEOUT = 60.0
 
@@ -44,10 +47,12 @@ class DownloadResult:
 def _options(out_dir: Path, name: str, hook, cookies_browser: str | None) -> dict:
     opts = {
         "format": FORMAT,
+        # A ordem padrão do yt-dlp ("hdr:12") prefere HDR10/HLG ao SDR de mesmo tamanho, e a edição não faz tone
+        # mapping: o final sairia em 8 bits marcado como HDR, com as faixas brancas estouradas.
+        "format_sort": ["hdr:sdr"],
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / f"{name.replace('%', '%%')}.%(ext)s"),
-        "writeinfojson": True,
-        "writethumbnail": True,
+        "writethumbnail": True,  # sem writeinfojson: o info.json é o registro do crédito, gravado por download()
         "postprocessors": [{"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}],
         # "<=?" deixa passar duração desconhecida; o "| !duration" do v1 não é OU no yt-dlp e quebrava o filtro
         "match_filter": yt_dlp.utils.match_filter_func(f"duration <=? {MAX_SECONDS}"),
@@ -171,8 +176,8 @@ async def download(url: str, out_dir: Path, on_progress: OnProgress, cookies_bro
             raise DownloadFailed("o vídeo não é Creative Commons; ignorado")
         meta = {k: full[k] for k in META_KEYS if full.get(k) is not None}
         info = out_dir / f"{name}.info.json"
-        if not info.is_file():
-            info = None
+        record = {k: full[k] for k in INFO_KEYS if full.get(k) is not None}
+        info.write_text(json.dumps(record, ensure_ascii=False, default=str), encoding="utf-8")
     capa = out_dir / f"{name}.jpg"
     if not capa.is_file():
         capa = await _frame(video, capa)

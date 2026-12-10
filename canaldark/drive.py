@@ -65,6 +65,11 @@ def pasta(canal: str, sub: str, *extra: str) -> str:
 Runner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]  # argv → (código de saída, stdout, stderr)
 RCLONE_MISSING = "rclone não encontrado: instale com `brew install rclone` e rode `rclone config`"
 RCLONE_NOT_FOUND = (3, 4)  # códigos de saída do rclone para pasta ou arquivo inexistente
+# Em toda chamada: nunca pede senha no terminal (com o rclone.conf criptografado e sem a senha no ambiente, falha na
+# hora em vez de travar) e não repete sozinho, porque as novas tentativas do _rclone já multiplicariam as dele.
+RCLONE_FLAGS = ("--ask-password=false", "--retries", "1")
+TRANSFER_TIMEOUT = 30 * 60  # limite de cada chamada que leva um vídeo (enviar, baixar, mover); passou, o rclone morre
+CALL_TIMEOUT = 2 * 60  # limite das chamadas pequenas (about, deletefile)
 
 
 def _parts(path: str) -> list[str]:
@@ -80,6 +85,10 @@ def _name(remoto: str) -> str:
     if not parts:
         raise DriveError(f"caminho vazio no Drive: {remoto!r}")
     return parts[-1]
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds / 60:g} min" if seconds >= 60 else f"{seconds:g} s"
 
 
 def _move(src: Path, dest: Path) -> None:
@@ -154,9 +163,11 @@ class PastaDrive:
 
 
 async def run_process(argv: list[str]) -> tuple[int, str, str]:
-    """Runner padrão do rclone: roda o comando e devolve (código de saída, stdout, stderr)."""
-    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
-                                                stderr=asyncio.subprocess.PIPE)
+    """Runner padrão do rclone: roda o comando e devolve (código de saída, stdout, stderr).
+
+    O stdin vem fechado: um pedido de senha no terminal travaria a chamada sem ninguém para ver."""
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await proc.communicate()
     except asyncio.CancelledError:  # a plataforma está parando: não deixa um rclone órfão mexendo no Drive
@@ -182,41 +193,50 @@ class RcloneDrive:
     def _target(self, remoto: str) -> str:
         return self.remote + "/".join([*_parts(self.base), *_parts(remoto)])
 
-    async def _rclone(self, *args: str, ok: tuple[int, ...] = (0,)) -> str:
-        """Roda o rclone até len(delays) vezes, esperando delays[i] depois da falha i; devolve o stdout."""
+    async def _rclone(self, *args: str, ok: tuple[int, ...] = (0,), transfer: bool = False) -> str:
+        """Roda o rclone até len(delays) vezes, esperando delays[i] depois da falha i; devolve o stdout.
+
+        Cada tentativa tem um limite (TRANSFER_TIMEOUT quando leva um vídeo, CALL_TIMEOUT nas outras): passou dele, o
+        processo morre e a tentativa conta como falha."""
+        limit = TRANSFER_TIMEOUT if transfer else CALL_TIMEOUT
         attempts = max(1, len(self.delays))
         for attempt in range(attempts):
             try:
-                code, out, err = await self.runner(["rclone", *args])
+                code, out, err = await asyncio.wait_for(self.runner(["rclone", *args, *RCLONE_FLAGS]), limit)
+                why = f"código {code}"
             except FileNotFoundError:
                 raise DriveError(RCLONE_MISSING) from None
+            except TimeoutError:  # o wait_for cancelou o runner, e o run_process matou o rclone
+                code, err, why = None, "", f"não terminou em {_duration(limit)}"
             if code in ok:
                 return out
             if attempt < attempts - 1:
                 await asyncio.sleep(self.delays[attempt])
         detail = err.strip()[-300:] or "sem detalhes"
-        raise DriveError(f"rclone {args[0]} falhou (código {code}) depois de {attempts} tentativa(s): {detail}")
+        raise DriveError(f"rclone {args[0]} falhou ({why}) depois de {attempts} tentativa(s): {detail}")
 
     async def enviar(self, local: Path, pasta: str) -> str:
         local = Path(local)
         if not local.is_file():
             raise DriveError(f"arquivo local não encontrado: {local}")
         remoto = _join(pasta, local.name)
-        await self._rclone("moveto", str(local), self._target(remoto))  # o rclone só apaga o local depois do envio
+        # o rclone só apaga o local depois do envio
+        await self._rclone("moveto", str(local), self._target(remoto), transfer=True)
         return remoto
 
     async def baixar(self, remoto: str, pasta_local: Path) -> Path:
         dest = Path(pasta_local) / _name(remoto)
-        await self._rclone("copyto", self._target(remoto), str(dest))
+        await self._rclone("copyto", self._target(remoto), str(dest), transfer=True)
         return dest
 
     async def mover(self, remoto: str, pasta: str) -> str:
         dest = _join(pasta, _name(remoto))
-        await self._rclone("moveto", self._target(remoto), self._target(dest))
+        await self._rclone("moveto", self._target(remoto), self._target(dest), transfer=True)
         return dest
 
     async def apagar(self, remoto: str) -> None:
-        await self._rclone("deletefile", self._target(remoto), ok=(0, *RCLONE_NOT_FOUND))
+        # Apaga de vez: na lixeira do Drive o arquivo continuaria contando nos 15 GB por 30 dias.
+        await self._rclone("deletefile", "--drive-use-trash=false", self._target(remoto), ok=(0, *RCLONE_NOT_FOUND))
 
     async def uso(self) -> DriveUsage:
         out = await self._rclone("about", self.remote, "--json")

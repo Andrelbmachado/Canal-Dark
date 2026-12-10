@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from canaldark import pack
-from canaldark.db import get_video, insert_video
+from canaldark.db import claim, count_states, get_video, insert_video
 from canaldark.drive import DriveError
 from canaldark.models import PlatformConfig, State
 from canaldark.pack import (download_pack_video, pack_download_worker, pack_in_progress, pack_manager, pack_tick,
@@ -222,6 +222,113 @@ async def test_worker_brings_down_only_active_channels(ctx, cfg_factory):
     assert (await get_video(ctx.db, paused)).estado == S.separado
     states = [e["data"]["estado"] for e in drain(sub) if e["type"] == "video.estado"]
     assert states == ["descendo", "pronto"]
+
+
+# ---- Drive fora do ar -------------------------------------------------------------
+
+
+async def logged(ctx, level=None) -> list[str]:
+    return [log["msg"] for log in await logs(ctx) if level is None or log["level"] == level]
+
+
+async def wait_logged(ctx, text, timeout=5.0) -> None:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not any(text in m for m in await logged(ctx)):
+        assert loop.time() < end, f"nenhum log com {text!r}: {await logged(ctx)}"
+        await asyncio.sleep(0.01)
+
+
+async def test_drive_outage_when_a_pack_starts_keeps_the_stock(ctx, monkeypatch):
+    """O token do rclone venceu (ou a rede caiu) bem quando o pacote do canal acabou: nenhum vídeo do estoque vai
+    para erro, e o próximo pacote espera o Drive responder."""
+    ctx.drive.offline = True
+    for i in range(60):
+        await add(ctx, i, remoto_bruto=f"teste/1-captados/{i}.mp4")
+    for _ in range(5):  # 5 voltas do gerente de pacotes, cada uma descendo tudo o que separou
+        await start_next_pack(ctx, "teste")
+        while (row := await claim(ctx.db, S.separado, S.descendo, channels=["teste"])) is not None:
+            await download_pack_video(ctx, row)
+    assert await count_states(ctx.db, "teste", [S.no_drive]) == 60
+    assert await count_states(ctx.db, "teste", [S.erro]) == 0
+    warned = await logged(ctx, "aviso")
+    assert len(warned) == 1 and "o Drive não respondeu" in warned[0]  # um aviso, não um por volta
+
+    ctx.drive.offline = False  # o Drive voltou: o pacote sai na próxima volta
+    monkeypatch.setattr(pack, "DRIVE_RETRY", 0)
+    assert len(await start_next_pack(ctx, "teste")) == 15
+    assert "o Drive voltou a responder; os pacotes continuam" in await logged(ctx, "info")
+
+
+async def test_drive_that_answers_but_fails_every_file_costs_one_pack_at_most(ctx):
+    """O Drive responde ao uso, mas nenhum arquivo desce (a pasta CanalDark foi apagada ou renomeada): um pacote
+    falha inteiro e o próximo espera, em vez de o estoque todo ir para erro, 15 por vez."""
+    for i in range(60):
+        await add(ctx, i, remoto_bruto=f"teste/1-captados/{i}.mp4")  # nenhum desses arquivos existe no Drive
+    for _ in range(5):
+        await start_next_pack(ctx, "teste")
+        while (row := await claim(ctx.db, S.separado, S.descendo, channels=["teste"])) is not None:
+            await download_pack_video(ctx, row)
+    assert await count_states(ctx.db, "teste", [S.erro]) == 15
+    assert await count_states(ctx.db, "teste", [S.no_drive]) == 45
+    warned = await logged(ctx, "aviso")
+    assert warned == ["[teste] nenhum vídeo do pacote 1 desceu do Drive: o próximo pacote espera até um deles "
+                      "descer (confira o Drive e use Tentar de novo) ou até todos serem descartados"]
+
+    # André confere o Drive e tenta de novo um vídeo: ele desce, e quando acaba o pacote 2 sai
+    retried = (await get_video(ctx.db, 1)).id
+    ctx.drive.files["teste/1-captados/0.mp4"] = b"v"
+    await pack.transition(ctx.db, retried, S.separado)
+    row = await claim(ctx.db, S.separado, S.descendo, channels=["teste"])
+    assert await download_pack_video(ctx, row) == S.pronto
+    assert await start_next_pack(ctx, "teste") == []  # o vídeo que desceu ainda ocupa o pacote 1
+    await pack.update_fields(ctx.db, retried, estado=S.arquivado)
+    assert len(await start_next_pack(ctx, "teste")) == 15
+
+
+async def test_discarding_the_failed_pack_releases_the_next(ctx):
+    for i in range(3):
+        await add(ctx, i, estado=S.descartado, pacote=1)
+    waiting = await add(ctx, 9)
+    assert await start_next_pack(ctx, "teste") == [waiting]
+
+
+async def test_drive_outage_mid_pack_puts_the_video_back_in_the_pack(ctx):
+    vid = await add(ctx, 1, estado=S.descendo, pacote=1, remoto_bruto="teste/1-captados/7.mp4")
+    ctx.drive.files["teste/1-captados/7.mp4"] = b"v"
+    ctx.drive.offline = True
+    sub = ctx.bus.subscribe()
+    assert await download_pack_video(ctx, await get_video(ctx.db, vid)) == S.separado
+    row = await get_video(ctx.db, vid)
+    assert (row.estado, row.erro, row.fila_erro, row.remoto_bruto, row.pacote) == (
+        S.separado, None, None, "teste/1-captados/7.mp4", 1)
+    events = drain(sub)
+    assert {"id": vid, "estado": "separado"} in [e["data"] for e in events if e["type"] == "video.estado"]
+    assert [e["data"]["level"] for e in events if e["type"] == "log"] == ["aviso"]
+
+
+async def test_worker_waits_for_the_drive_and_then_goes_on(ctx, monkeypatch):
+    monkeypatch.setattr(pack, "IDLE_SLEEP", 0.01)
+    monkeypatch.setattr(pack, "DRIVE_RETRY", 0.05, raising=False)
+    first = await add(ctx, 1, estado=S.separado, pacote=1, remoto_bruto="teste/1-captados/1.mp4")
+    second = await add(ctx, 2, estado=S.separado, pacote=1, remoto_bruto="teste/1-captados/2.mp4")
+    ctx.drive.files.update({"teste/1-captados/1.mp4": b"a", "teste/1-captados/2.mp4": b"b"})
+    ctx.drive.offline = True
+    task = asyncio.create_task(pack_download_worker(ctx))
+    try:
+        await wait_logged(ctx, "o Drive não respondeu")
+        await asyncio.sleep(0.2)  # o Drive segue fora do ar: o trabalhador só testa o Drive, não desce nada
+        assert [c[0] for c in ctx.drive.calls if c[0] != "uso"] == ["mover", "baixar"]  # só a 1ª tentativa
+        assert [(await get_video(ctx.db, v)).estado for v in (first, second)] == [S.separado, S.separado]
+        ctx.drive.offline = False
+        await wait_state(ctx, first, S.pronto)
+        await wait_state(ctx, second, S.pronto)
+    finally:
+        ctx.stop.set()
+        await asyncio.wait_for(task, 2)
+    drive_logs = [(log["level"], log["msg"]) for log in await logs(ctx) if log["msg"].startswith("o Drive")]
+    assert [level for level, _ in drive_logs] == ["aviso", "info"]  # um aviso ao cair e um registro ao voltar
+    assert drive_logs[1][1] == "o Drive voltou a responder; os pacotes continuam"
 
 
 async def test_worker_survives_an_unexpected_error(ctx, monkeypatch):

@@ -94,6 +94,7 @@ async def _run(args) -> int:
     if missing:
         return _error(f"{' e '.join(missing)} não encontrado: instale com `brew install ffmpeg-full` (Mac) "
                       "ou `sudo apt install ffmpeg` (Linux)")
+    from canaldark.drive import RCLONE_MISSING
     from canaldark.pipeline import Pipeline, build_ctx
 
     try:
@@ -102,6 +103,8 @@ async def _run(args) -> int:
         return _error(f"não consegui carregar a configuração de {root}: {e}")
     pipeline = lock = None
     try:
+        if ctx.plat.drive.tipo == "rclone" and shutil.which("rclone") is None:
+            return _error(RCLONE_MISSING)  # sem ele, todo envio ao Drive falharia, vídeo por vídeo
         if not ctx.cfgs:
             return _error(f"nenhum canal em {root / 'canais'}/*.yaml")
         port = args.porta or ctx.plat.porta

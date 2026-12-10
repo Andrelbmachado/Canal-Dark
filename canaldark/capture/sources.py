@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -15,9 +16,13 @@ from canaldark.models import Candidate, SourceSpec
 Extractor = Callable[[str, dict], Awaitable[dict]]  # (url, opções do yt-dlp) → info com "entries"
 
 CC_FILTER = "EgIwAQ%3D%3D"  # filtro "Creative Commons" da busca do YouTube
+# Só o filtro Creative Commons ordena por relevância, sem data: a mesma lista a cada ciclo. Com um filtro de data junto
+# (esta semana, este mês, este ano), a lista muda; a busca alterna entre os quatro, um por ciclo.
+CC_FILTERS = (CC_FILTER, "EgQIAzAB", "EgQIBDAB", "EgQIBTAB")
 # O YouTube tirou a ordem "por data de envio" da busca e o yt-dlp atual não tem mais "ytsearchdate";
 # o mais perto disso é filtrar por "esta semana" + "vídeos" (a nota já prefere os mais novos).
 RECENT_FILTER = "EgQIAxAB"
+PAGES = 10  # as buscas do Pexels e do Pixabay andam por 10 páginas, uma por ciclo, e voltam à primeira
 CHANNEL_TABS = {"shorts", "videos", "featured", "streams", "live", "playlists", "community", "posts", "podcasts",
                 "releases", "about"}
 BOT_MARKERS = ("Sign in to confirm", "not a bot")
@@ -31,6 +36,10 @@ _YT_CHANNEL_ID = re.compile(r"UC[\w-]{22}")
 
 class SourceError(Exception):
     """Uma fonte não pôde ser lida; a mensagem vai para o log da aba Captação."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status  # o código HTTP da resposta, quando a fonte respondeu
 
 
 def is_bot_check(message: str) -> bool:
@@ -50,11 +59,11 @@ def _channel_shorts(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, "/" + "/".join([*segments, "shorts"]), "", ""))
 
 
-def listing_url(spec: SourceSpec, limit: int = 30) -> str:
+def listing_url(spec: SourceSpec, limit: int = 30, cycle: int = 0) -> str:
     if spec.tipo == "youtube_canal":
         return _channel_shorts(spec.url)
     if spec.tipo == "youtube_busca":
-        sp = CC_FILTER if spec.so_creative_commons else RECENT_FILTER
+        sp = CC_FILTERS[cycle % len(CC_FILTERS)] if spec.so_creative_commons else RECENT_FILTER
         return f"https://www.youtube.com/results?search_query={quote_plus(spec.busca.strip())}&sp={sp}"
     if spec.tipo == "pexels":
         return PEXELS_URL
@@ -137,7 +146,7 @@ def _short(message: str, limit: int = 300) -> str:
     return message if len(message) <= limit else message[: limit - 1] + "…"
 
 
-async def _list_ytdlp(spec: SourceSpec, extract: Extractor, limit: int) -> list[Candidate]:
+async def _list_ytdlp(spec: SourceSpec, extract: Extractor, limit: int, cycle: int) -> list[Candidate]:
     opts = {
         "extract_flat": "in_playlist",
         "quiet": True,
@@ -148,7 +157,7 @@ async def _list_ytdlp(spec: SourceSpec, extract: Extractor, limit: int) -> list[
     }
     try:
         try:
-            info = await extract(listing_url(spec, limit), opts)
+            info = await extract(listing_url(spec, limit, cycle), opts)
         except Exception as e:
             if spec.tipo != "youtube_busca" or spec.so_creative_commons or is_bot_check(str(e)):
                 raise
@@ -185,9 +194,9 @@ async def _get_json(client: httpx.AsyncClient, name: str, service: str, url: str
         raise SourceError(f"sem conexão com o {name} ({type(e).__name__})") from None
     if resp.status_code in (401, 403):
         raise SourceError(f"o {name} recusou a chave (HTTP {resp.status_code}): confira com "
-                          f"`canaldark auth {service}`")
+                          f"`canaldark auth {service}`", resp.status_code)
     if resp.status_code != 200:
-        raise SourceError(f"o {name} respondeu HTTP {resp.status_code}")
+        raise SourceError(f"o {name} respondeu HTTP {resp.status_code}", resp.status_code)
     try:
         data = resp.json()
     except ValueError:
@@ -199,10 +208,25 @@ def _portrait(width, height) -> bool:
     return isinstance(width, int) and isinstance(height, int) and height > width
 
 
-async def _list_pexels(spec: SourceSpec, client: httpx.AsyncClient, key: str, limit: int) -> list[Candidate]:
-    params = {"query": spec.busca.strip(), "orientation": "portrait", "per_page": min(limit, 80)}
-    data = await _get_json(client, "Pexels", "pexels", listing_url(spec), params=params,
-                           headers={"Authorization": key})
+def _page(cycle: int) -> int:
+    return 1 + cycle % PAGES
+
+
+async def _list_pexels(spec: SourceSpec, client: httpx.AsyncClient, key: str, limit: int,
+                       cycle: int) -> list[Candidate]:
+    per_page = min(limit, 80)
+    params = {"query": spec.busca.strip(), "orientation": "portrait", "per_page": per_page}
+    headers = {"Authorization": key}
+    page = _page(cycle)
+    data = await _get_json(client, "Pexels", "pexels", listing_url(spec), params={**params, "page": page},
+                           headers=headers)
+    total = data.get("total_results")
+    if not data.get("videos") and isinstance(total, int) and total > 0:
+        # passou da última página: pede uma que existe, seguindo a mesma rotação
+        existing = 1 + cycle % math.ceil(total / per_page)
+        if existing != page:
+            data = await _get_json(client, "Pexels", "pexels", listing_url(spec),
+                                   params={**params, "page": existing}, headers=headers)
     found = []
     for video in data.get("videos") or []:
         files = [f for f in video.get("video_files") or []
@@ -220,9 +244,18 @@ async def _list_pexels(spec: SourceSpec, client: httpx.AsyncClient, key: str, li
     return found[:limit]
 
 
-async def _list_pixabay(spec: SourceSpec, client: httpx.AsyncClient, key: str, limit: int) -> list[Candidate]:
-    params = {"key": key, "q": spec.busca.strip(), "per_page": max(3, min(limit, 200)), "safesearch": "true"}
-    data = await _get_json(client, "Pixabay", "pixabay", listing_url(spec), params=params)
+async def _list_pixabay(spec: SourceSpec, client: httpx.AsyncClient, key: str, limit: int,
+                        cycle: int) -> list[Candidate]:
+    params = {"key": key, "q": spec.busca.strip(), "per_page": max(3, min(limit, 200)), "safesearch": "true",
+              "order": "latest"}  # os mais novos primeiro: o padrão ("popular") devolve sempre os mesmos
+    page = _page(cycle)
+    try:
+        data = await _get_json(client, "Pixabay", "pixabay", listing_url(spec), params={**params, "page": page})
+    except SourceError as e:
+        if page == 1 or e.status != 400:
+            raise
+        # o Pixabay responde 400 a uma página além do fim (ele só mostra até 500 resultados): volta à primeira
+        data = await _get_json(client, "Pixabay", "pixabay", listing_url(spec), params={**params, "page": 1})
     found = []
     for hit in data.get("hits") or []:
         videos = hit.get("videos") or {}
@@ -242,10 +275,13 @@ async def _list_pixabay(spec: SourceSpec, client: httpx.AsyncClient, key: str, l
 
 
 async def list_candidates(spec: SourceSpec, *, client: httpx.AsyncClient, extract: Extractor | None = None,
-                          keys: dict[str, str] | None = None, limit: int = 30) -> list[Candidate]:
-    """Os vídeos mais recentes de uma fonte; falha com SourceError (em português)."""
+                          keys: dict[str, str] | None = None, limit: int = 30, cycle: int = 0) -> list[Candidate]:
+    """Os vídeos mais recentes de uma fonte; falha com SourceError (em português).
+
+    `cycle` é o número do ciclo de captação: escolhe a página do Pexels e do Pixabay e o filtro de data da busca
+    Creative Commons, para cada ciclo ver uma parte diferente dos resultados."""
     if spec.tipo == "pexels":
-        return await _list_pexels(spec, client, _key(keys, "pexels", "Pexels"), limit)
+        return await _list_pexels(spec, client, _key(keys, "pexels", "Pexels"), limit, cycle)
     if spec.tipo == "pixabay":
-        return await _list_pixabay(spec, client, _key(keys, "pixabay", "Pixabay"), limit)
-    return await _list_ytdlp(spec, extract or ytdlp_extractor(), limit)
+        return await _list_pixabay(spec, client, _key(keys, "pixabay", "Pixabay"), limit, cycle)
+    return await _list_ytdlp(spec, extract or ytdlp_extractor(), limit, cycle)

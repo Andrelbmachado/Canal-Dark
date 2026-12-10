@@ -1,9 +1,11 @@
 """Testes da etapa de captação: ciclo de busca, download, envio ao Drive e os trabalhadores."""
 import asyncio
+import itertools
 import json
 import math
 import shutil
 import subprocess
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -12,13 +14,15 @@ import pytest
 import yt_dlp
 
 from canaldark.capture import download as dl
-from canaldark.capture import sources, stage
+from canaldark.capture import sources, stage, trends
 from canaldark.capture.download import DownloadFailed, DownloadResult
 from canaldark.capture.sources import SourceError
+from canaldark import db as db_mod
 from canaldark.capture.stage import capture_cycle, download_one, upload_one
-from canaldark.db import get_video, insert_video, update_fields
-from canaldark.drive import DriveError, DriveUsage
+from canaldark.db import claim, count_states, get_video, insert_video, update_fields
+from canaldark.drive import DriveError, DriveUsage, PastaDrive
 from canaldark.models import Candidate, State
+from tests.fakes.drive import FakeDrive
 
 NOW = datetime.now(timezone.utc)
 
@@ -115,7 +119,9 @@ async def test_cycle_skips_seen_and_failed_sources(ctx, cfg_factory):
     assert any("@Quebrado" in m and "o canal sumiu" in m for m in warnings(drain(sub)))
 
 
-async def test_nothing_new_means_no_trends_request(ctx):
+async def test_trends_are_refreshed_even_without_new_videos(ctx):
+    """O painel mostra o cache das tendências: cada ciclo pede a lista, achando vídeo novo ou não (o cache do
+    trending_terms segura a rede em uma busca por hora)."""
     await insert_video(ctx.db, "teste", "https://www.youtube.com/shorts/v1", "visto antes")
     asked = []
 
@@ -124,7 +130,35 @@ async def test_nothing_new_means_no_trends_request(ctx):
         return []
 
     assert await cycle(ctx, lister({"busca: teste": [cand(1)]}), trends_fn) == 0
-    assert asked == []
+    assert asked == ["BR"]
+
+
+RSS = ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Em alta</title>'
+       "<item><title>Flamengo</title></item><item><title>Lula</title></item></channel></rss>")
+
+
+@pytest.mark.parametrize("why", ["estoque cheio", "limite do dia", "Drive cheio"])
+async def test_trends_are_refreshed_when_capture_waits(ctx, cfg_factory, monkeypatch, why):
+    """Com o estoque cheio (o normal depois de alguns dias: saem 3 ou 4 vídeos por dia, e são 48 ciclos), a lista
+    "Em alta agora no Brasil" do painel ficaria vazia depois de um reinício, ou velha."""
+    monkeypatch.setattr(trends, "_cache", {})
+    monkeypatch.setattr(trends, "_failed", {})
+    ctx.cfgs["teste"] = cfg_factory(estoque_max=1 if why == "estoque cheio" else 60,
+                                    captar_por_dia=1 if why == "limite do dia" else 20)
+    await insert_video(ctx.db, "teste", "https://x.com/1", "a", estado=State.no_drive)
+    if why == "Drive cheio":
+        ctx.drive.usage = DriveUsage(95, 100)
+    asked = []
+
+    async def trends_fn(client, geo="BR", **kwargs):
+        asked.append(geo)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=RSS))) as rss:
+            return await trends.trending_terms(rss, geo, **kwargs)
+
+    calls = []
+    assert await cycle(ctx, lister({"busca: teste": [cand(2)]}, calls), trends_fn) == 0
+    assert calls == []  # a captação esperou: nem leu as fontes
+    assert asked == ["BR"] and trends.cached_terms("BR") == ["Flamengo", "Lula"]
 
 
 async def test_cycle_stops_when_stock_full(ctx, cfg_factory):
@@ -187,11 +221,100 @@ async def test_cycle_goes_on_when_drive_usage_fails(ctx):
     assert any("rclone about falhou" in m for m in warnings(drain(sub)))
 
 
+DiskUsage = namedtuple("DiskUsage", "total used free")
+
+
+@pytest.fixture(autouse=True)
+def disk(monkeypatch):
+    """Disco falso em todos os testes daqui, com 100 GB livres: o resultado não depende do disco de quem roda os
+    testes. O teste escolhe quantos GB estão livres (por pasta, se quiser) e vê as pastas consultadas."""
+    state = {"free_gb": 100.0, "by_folder": {}, "asked": []}
+
+    def disk_usage(path):
+        path = Path(path)
+        state["asked"].append(path)
+        free_gb = next((gb for folder, gb in state["by_folder"].items() if path.is_relative_to(folder)),
+                       state["free_gb"])
+        free = int(free_gb * 10**9)
+        return DiskUsage(500 * 10**9, 500 * 10**9 - free, free)
+
+    monkeypatch.setattr(stage.shutil, "disk_usage", disk_usage)
+    return state
+
+
+async def test_low_disk_pauses_capture_with_one_warning(ctx, disk):
+    """Com a pasta local como Drive não há cota (o limite_uso nunca vale): o piso do disco protege o Mac."""
+    ctx.drive.usage = DriveUsage(10, None)
+    disk["free_gb"] = 2.0
+    calls = []
+    sub = ctx.bus.subscribe()
+    for _ in range(3):
+        assert await cycle(ctx, lister({"busca: teste": [cand(1)]}, calls)) == 0
+    assert calls == []  # nem lê as fontes
+    assert warnings(drain(sub)) == ["pouco espaço no disco (2,0 GB livres): a captação espera até ter 5 GB"]
+    assert any(ctx.data.is_relative_to(p) for p in disk["asked"])  # o disco onde fica dados/
+
+    disk["free_gb"] = 6.5  # André liberou espaço
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]}, calls)) == 1
+    infos = [e["data"]["msg"] for e in drain(sub) if e["type"] == "log" and e["data"]["level"] == "info"]
+    assert "o disco voltou a ter espaço (6,5 GB livres): a captação continua" in infos
+
+
+async def test_low_disk_under_the_local_drive_folder_pauses_capture(ctx, tmp_path, disk):
+    folder = tmp_path / "externo" / "CanalDark"
+    folder.mkdir(parents=True)
+    ctx.drive = PastaDrive(folder)  # pasta_local num outro disco
+    disk["by_folder"] = {tmp_path / "externo": 1.2}
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 0
+    disk["by_folder"] = {}
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 1
+
+
 async def test_cycle_survives_trends_failure(ctx):
     async def broken(client, geo="BR", **kwargs):
         raise RuntimeError("trends fora do ar")
 
     assert await cycle(ctx, lister({"busca: teste": [cand(1)]}), broken) == 1
+
+
+async def test_each_cycle_asks_the_sources_for_a_different_page(ctx, cfg_factory, monkeypatch):
+    """Pexels, Pixabay e a busca Creative Commons: a mesma pergunta a cada ciclo só traz a primeira página, que já foi
+    vista depois de alguns dias (o bebes_gatos secava em umas 2 semanas). A rotação sai do relógio, então um
+    reinício não a leva de volta à primeira página."""
+    ctx.keys = {"pexels": "P", "pixabay": "X"}
+    ctx.cfgs["teste"] = cfg_factory(fontes=[
+        {"tipo": "pexels", "busca": "cute cat"}, {"tipo": "pixabay", "busca": "kitten"},
+        {"tipo": "youtube_busca", "busca": "gatos fofos", "so_creative_commons": True}])
+    requests = []
+
+    def handler(request):  # uma página com um vídeo deitado: nenhum candidato, nem nova tentativa de página
+        requests.append(request)
+        if request.url.host == "api.pexels.com":
+            return httpx.Response(200, json={"videos": [{"id": 1, "url": "https://www.pexels.com/video/1/",
+                                                         "video_files": [{"width": 1920, "height": 1080,
+                                                                          "link": "https://v.pexels.com/1.mp4"}]}]})
+        return httpx.Response(200, json={"hits": [{"id": 9, "pageURL": "https://pixabay.com/videos/id-9/",
+                                                   "videos": {"large": {"url": "https://cdn.pixabay.com/9.mp4",
+                                                                        "width": 1920, "height": 1080}}}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(stage.httpx, "AsyncClient",
+                        lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    searched = []
+
+    async def extract(url, opts):
+        searched.append(url)
+        return {"entries": []}
+
+    monkeypatch.setattr(stage, "ytdlp_extractor", lambda cookies=None: extract)
+    for minutes in (0, 30):  # dois ciclos seguidos do canal
+        await capture_cycle(ctx, "teste", trends_fn=no_trends, now=NOW + timedelta(minutes=minutes))
+    pexels = [r.url.params.get("page") for r in requests if r.url.host == "api.pexels.com"]
+    pixabay = [r.url.params for r in requests if r.url.host == "pixabay.com"]
+    assert len(pexels) == 2 and pexels[0] != pexels[1]
+    assert len(pixabay) == 2 and pixabay[0].get("page") != pixabay[1].get("page")
+    assert {p.get("order") for p in pixabay} == {"latest"}  # o Pixabay manda os mais novos primeiro
+    assert len(searched) == 2 and searched[0] != searched[1]  # a busca Creative Commons muda o filtro de data
 
 
 async def test_cycle_passes_keys_and_channel_cookies_to_sources(ctx, cfg_factory, monkeypatch):
@@ -274,13 +397,63 @@ async def test_download_via_yt_dlp_writes_video_info_and_cover(tmp_path, monkeyp
     assert res.meta["duration"] == 33 and progress[-1] == 100
     opts, = calls
     assert opts["outtmpl"] == str(out / "7.%(ext)s")
-    assert opts["writeinfojson"] and opts["writethumbnail"] and opts["merge_output_format"] == "mp4"
+    assert opts["writethumbnail"] and opts["merge_output_format"] == "mp4"
+    assert not opts.get("writeinfojson")  # o info.json é o registro do crédito, sem o despejo do yt-dlp
+    assert json.loads(res.info.read_text()) == {"id": "abc", "title": "T", "duration": 33}
     assert {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"} in opts["postprocessors"]
     assert opts["cookiesfrombrowser"] == ("chrome",)
     accepts = opts["match_filter"]
     assert accepts({"id": "abc", "title": "T", "duration": 601}, incomplete=False)  # texto = motivo da recusa
     assert accepts({"duration": 600}, incomplete=False) is None
     assert accepts({}, incomplete=False) is None  # duração desconhecida passa
+
+
+async def test_info_json_keeps_only_the_credit_fields(tmp_path, monkeypatch):
+    """O info.json do yt-dlp leva os cookies do navegador, os cabeçalhos HTTP e os links assinados de cada formato, e
+    sobe para o Drive: só o registro do crédito pode ficar."""
+    full = {"id": "7300", "title": "Dança do gato", "uploader": "Ana", "uploader_id": "@ana", "channel": "Ana",
+            "license": "Creative Commons Attribution license (reuse allowed)", "duration": 20,
+            "webpage_url": "https://www.tiktok.com/@ana/video/7300", "uploader_url": "https://www.tiktok.com/@ana",
+            "upload_date": "20261201", "timestamp": 1764590400,
+            "cookies": "sessionid=SEGREDO; Domain=.tiktok.com; Path=/; Secure",
+            "http_headers": {"Cookie": "sessionid=SEGREDO", "User-Agent": "Mozilla/5.0"},
+            "url": "https://v16-webapp-prime.tiktok.com/video/abc.mp4?assinatura=1",
+            "formats": [{"format_id": "h264", "url": "https://v16-webapp-prime.tiktok.com/video/abc.mp4",
+                         "cookies": "sessionid=SEGREDO", "http_headers": {"Cookie": "sessionid=SEGREDO"}}]}
+    calls = []
+
+    class DumpingYDL:
+        """Grava o despejo completo do yt-dlp, como o writeinfojson faria, mesmo que a opção venha desligada."""
+        def __init__(self, opts):
+            self.opts = opts
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=True):
+            base = self.opts["outtmpl"].removesuffix(".%(ext)s")
+            Path(base + ".mp4").write_bytes(b"video")
+            Path(base + ".info.json").write_text(json.dumps(full), encoding="utf-8")
+            return {**full, "requested_downloads": [{"filepath": base + ".mp4", "http_headers": full["http_headers"]}]}
+
+    monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", DumpingYDL)
+    out = tmp_path / "captados"
+    res = await dl.download("https://www.tiktok.com/@ana/video/7300", out, recorder([]), "chrome", name="7")
+    text = res.info.read_text(encoding="utf-8")
+    assert "SEGREDO" not in text and "cookies" not in text and "http_headers" not in text
+    assert "v16-webapp-prime" not in text and "formats" not in text  # nem os links assinados (levam o IP)
+    record = json.loads(text)
+    assert (record["title"], record["uploader"], record["license"], record["webpage_url"]) == (
+        "Dança do gato", "Ana", "Creative Commons Attribution license (reuse allowed)",
+        "https://www.tiktok.com/@ana/video/7300")
+    assert (record["uploader_url"], record["upload_date"], record["timestamp"]) == (
+        "https://www.tiktok.com/@ana", "20261201", 1764590400)
+    assert not calls[0].get("writeinfojson")  # o despejo completo nem chega ao disco
+    assert sorted(p.name for p in out.iterdir()) == ["7.info.json", "7.mp4"]
 
 
 @pytest.mark.parametrize("sizes,expected", [
@@ -296,6 +469,24 @@ def test_format_picks_full_hd_in_any_orientation(sizes, expected):
     pick = yt_dlp.YoutubeDL({"quiet": True}).build_format_selector(dl.FORMAT)
     chosen = next(iter(pick({"formats": [audio, *videos], "has_merged_format": False, "incomplete_formats": False})))
     assert chosen["format_id"] == f"{expected}+audio"
+
+
+def test_format_prefers_sdr_over_hdr(tmp_path):
+    """A ordem padrão do yt-dlp ("hdr:12") põe o HDR10 e o HLG na frente do SDR de mesmo tamanho, e a edição não faz
+    tone mapping: a captação pede a versão SDR. Roda a seleção real do yt-dlp com as opções da captação."""
+    def video(format_id, dynamic_range, vcodec):
+        return {"format_id": format_id, "width": 1080, "height": 1920, "fps": 30, "vcodec": vcodec, "acodec": "none",
+                "ext": "mp4", "dynamic_range": dynamic_range, "url": f"https://x/{format_id}"}
+
+    audio = {"format_id": "aud", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "url": "https://x/a"}
+    opts = {**dl._options(tmp_path, "7", lambda d: None, None), "postprocessors": []}
+    assert opts["format_sort"] == ["hdr:sdr"]
+    info = {"id": "x", "title": "t", "extractor": "fake", "extractor_key": "Fake", "webpage_url": "https://x/v",
+            "formats": [audio, video("sdr", "SDR", "avc1.640028"), video("hdr", "HDR10", "vp09.02.51.10"),
+                        video("hlg", "HLG", "vp09.02.51.10")]}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        chosen = ydl.process_ie_result(info, download=False)
+    assert chosen["format_id"] == "sdr+aud"
 
 
 async def test_download_retries_then_raises(tmp_path, monkeypatch, no_wait):
@@ -496,6 +687,53 @@ async def test_upload_failure_goes_to_erro_baixado(ctx):
     assert after.fila_erro == State.baixado and "sem rede" in after.erro
     assert after.remoto_bruto == f"teste/1-captados/{row.id}.mp4"  # gravado antes de enviar
     assert Path(row.caminho_local).exists() and after.caminho_local == row.caminho_local
+
+
+class BrokenDrive(FakeDrive):
+    """O Drive recusa todo envio (token do rclone vencido, remote apagado); o uso ainda responde."""
+
+    async def enviar(self, local, pasta):
+        self.calls.append(("enviar", local, pasta))
+        raise DriveError("rclone moveto falhou (código 1) depois de 3 tentativa(s): couldn't fetch token")
+
+
+async def test_broken_drive_does_not_pile_up_videos_on_disk(ctx, cfg_factory, monkeypatch):
+    """Com todo envio ao Drive falhando por dias, os vídeos em erro antes do Drive (com o MP4 no disco) contam no
+    estoque: a captação para em estoque_max, em vez de baixar captar_por_dia vídeos por dia para o erro."""
+    ctx.cfgs["teste"] = cfg_factory(captar_por_dia=20, estoque_max=10)
+    ctx.drive = BrokenDrive()
+    monkeypatch.setattr(stage, "download", fake_download({}))
+    clock = {"now": NOW}
+    monkeypatch.setattr(db_mod, "now_iso", lambda: clock["now"].isoformat(timespec="seconds"))  # criado_em simulado
+    numbers = itertools.count()
+
+    async def list_fn(spec, **kwargs):  # uma busca movimentada: 30 vídeos novos a cada ciclo
+        return [cand(next(numbers)) for _ in range(30)]
+
+    sub = ctx.bus.subscribe()
+    day0 = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+    for step in range(2 * 48):  # 2 dias, um ciclo a cada 30 min
+        clock["now"] = day0 + timedelta(minutes=30 * step)
+        await capture_cycle(ctx, "teste", list_fn=list_fn, trends_fn=no_trends, now=clock["now"])
+        while (row := await claim(ctx.db, State.descoberto, State.baixando)) is not None:
+            await download_one(ctx, row)
+        while (row := await claim(ctx.db, State.baixado, State.enviando)) is not None:
+            await upload_one(ctx, row)
+    assert await count_states(ctx.db, "teste", [State.erro]) == 10
+    assert len(list((ctx.data / "captados" / "teste").glob("*.mp4"))) == 10
+    full = [e["data"]["msg"] for e in drain(sub) if e["type"] == "log" and "estoque cheio" in e["data"]["msg"]]
+    assert full[-1] == ("[teste] estoque cheio (10 de 10 vídeos, 10 com erro no envio ao Drive); "
+                        "captação em espera")
+
+
+async def test_download_errors_do_not_count_as_stock(ctx, cfg_factory):
+    """Um vídeo recusado no download (não é Creative Commons, longo demais) não tem arquivo no disco: se contasse,
+    as recusas encheriam o estoque e a captação pararia de vez."""
+    ctx.cfgs["teste"] = cfg_factory(estoque_max=2)
+    for i in range(2):
+        await insert_video(ctx.db, "teste", f"https://x.com/{i}", "x", estado=State.erro, fila_erro=State.descoberto)
+    assert await stage.stock_count(ctx.db, "teste") == 0
+    assert await cycle(ctx, lister({"busca: teste": [cand(1)]})) == 1
 
 
 async def test_upload_resumes_after_crash_mid_move(ctx):

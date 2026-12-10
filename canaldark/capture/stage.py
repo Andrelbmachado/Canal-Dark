@@ -15,13 +15,76 @@ from canaldark.capture.sources import list_candidates, ytdlp_extractor
 from canaldark.capture.trends import trending_terms
 from canaldark.context import Ctx
 from canaldark.db import claim, count_states, get_video, insert_video, seen, transition, update_fields
-from canaldark.drive import CAPTADOS, pasta
+from canaldark.drive import CAPTADOS, PastaDrive, pasta
 from canaldark.models import Candidate, SourceSpec, State, VideoRow
 from canaldark.rules import SP
 
 S = State
 STOCK_STATES = (S.descoberto, S.baixando, S.baixado, S.enviando, S.no_drive)  # vídeos esperando na aba Captação
 IDLE_SLEEP = 3
+DISK_FLOOR_GB = 5  # com menos que isso livre no disco de dados/ (ou no da pasta do Drive local), a captação espera
+
+_disk_low: dict[Path, bool] = {}  # pasta de dados → o último ciclo achou o disco abaixo do piso
+
+
+def _existing(path: Path) -> Path:
+    """O caminho, ou a pasta mais próxima acima dele que já existe (dados/ pode ainda nem ter sido criada)."""
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def _free_bytes(ctx: Ctx) -> int | None:
+    """O espaço livre do disco de dados/ e, com o Drive numa pasta local, do disco dela (o menor dos dois)."""
+    folders = [ctx.data]
+    if isinstance(ctx.drive, PastaDrive):
+        folders.append(ctx.drive.root)
+    free = None
+    for folder in folders:
+        try:
+            space = shutil.disk_usage(_existing(Path(folder))).free
+        except OSError:
+            continue
+        free = space if free is None else min(free, space)
+    return free
+
+
+def _gb(size: int) -> str:
+    return f"{size / 10**9:.1f}".replace(".", ",")
+
+
+async def _disk_full(ctx: Ctx) -> bool:
+    """True com o disco abaixo de DISK_FLOOR_GB livres; avisa quando fica baixo e registra quando volta a ter espaço.
+
+    Sem conseguir ler o disco, a captação segue, como quando o Drive não diz o uso."""
+    free = _free_bytes(ctx)
+    if free is None:
+        return False
+    low = free < DISK_FLOOR_GB * 10**9
+    if low != _disk_low.get(ctx.data, False):
+        _disk_low[ctx.data] = low
+        if low:
+            await ctx.bus.log("captacao", f"pouco espaço no disco ({_gb(free)} GB livres): a captação espera até ter "
+                                          f"{DISK_FLOOR_GB} GB", "aviso")
+        else:
+            await ctx.bus.log("captacao", f"o disco voltou a ter espaço ({_gb(free)} GB livres): a captação continua")
+    return low
+
+
+async def _failed_uploads(db, channel: str) -> int:
+    """Vídeos em erro que não chegaram ao Drive: o MP4 continua em dados/captados, esperando Tentar de novo."""
+    async with db.execute("SELECT COUNT(*) FROM videos WHERE canal = ? AND estado = ? AND fila_erro = ?",
+                          (channel, S.erro.value, S.baixado.value)) as cur:
+        return (await cur.fetchone())[0]
+
+
+async def stock_count(db, channel: str) -> int:
+    """O estoque do canal: os vídeos da aba Captação, mais os que falharam no envio ao Drive.
+
+    Sem estes, um Drive quebrado por dias faria a captação baixar captar_por_dia vídeos por dia para o erro, cada um
+    com o arquivo no disco. Os que falharam no download não contam: não têm arquivo, e as recusas (não é Creative
+    Commons, longo demais) encheriam o estoque."""
+    return await count_states(db, channel, STOCK_STATES) + await _failed_uploads(db, channel)
 
 
 async def _created_today(db, channel: str, now: datetime) -> int:
@@ -48,6 +111,23 @@ async def _drive_full(ctx: Ctx, channel: str) -> bool:
     return False
 
 
+def _cycle_number(now: datetime, every_min: int) -> int:
+    """O número do ciclo de captação, tirado do relógio: muda a cada ciclo e um reinício não o leva de volta a zero.
+
+    É ele que escolhe a página do Pexels e do Pixabay e o filtro de data da busca Creative Commons."""
+    return int(now.timestamp() // (max(1, every_min) * 60))
+
+
+async def _trends(trends_fn: Callable[..., Awaitable[list[str]]], geo: str) -> list[str]:
+    """Os termos em alta; nunca lança. Roda em todo ciclo, mesmo quando a captação espera: é o que mantém em dia a
+    lista "Em alta agora" do painel (o cache do trending_terms segura a rede em uma busca por hora)."""
+    try:
+        async with httpx.AsyncClient() as client:
+            return await trends_fn(client, geo)
+    except Exception:
+        return []
+
+
 async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaitable[list[Candidate]]] | None = None,
                         trends_fn: Callable[..., Awaitable[list[str]]] | None = None,
                         now: datetime | None = None) -> int:
@@ -56,9 +136,14 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
     trends_fn = trends_fn or trending_terms
     cfg = ctx.cfgs[channel]
     now = now or datetime.now(timezone.utc)
-    stock = await count_states(ctx.db, channel, STOCK_STATES)
+    trending = await _trends(trends_fn, ctx.plat.tendencias_geo)  # antes de qualquer espera
+    if await _disk_full(ctx):
+        return 0
+    stock = await stock_count(ctx.db, channel)
     if stock >= cfg.estoque_max:
-        await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos); "
+        failed = await _failed_uploads(ctx.db, channel)
+        detail = f", {failed} com erro no envio ao Drive" if failed else ""
+        await ctx.bus.log("captacao", f"[{channel}] estoque cheio ({stock} de {cfg.estoque_max} vídeos{detail}); "
                                       "captação em espera")
         return 0
     if await _drive_full(ctx, channel):
@@ -69,23 +154,18 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
         return 0
 
     found: list[tuple[SourceSpec, Candidate]] = []
-    trending: list[str] = []
+    turn = _cycle_number(now, cfg.intervalo_captacao_min)
     async with httpx.AsyncClient() as client:
         extract = ytdlp_extractor(cfg.cookies_navegador)
         for spec in cfg.fontes:
             try:
-                listed = await list_fn(spec, client=client, extract=extract, keys=ctx.keys)
+                listed = await list_fn(spec, client=client, extract=extract, keys=ctx.keys, cycle=turn)
             except Exception as e:  # uma fonte quebrada não para as outras
                 await ctx.bus.log("captacao", f"[{channel}] não consegui ler a fonte {spec.rotulo()}: {e}", "aviso")
                 continue
             for c in listed:
                 if passes(c, banned=cfg.palavras_proibidas) and not await seen(ctx.db, c.url):
                     found.append((spec, c))
-        if found:
-            try:
-                trending = await trends_fn(client, ctx.plat.tendencias_geo)
-            except Exception:
-                trending = []
 
     ranked = sorted(((score(c, keywords=cfg.palavras_chave, trending=trending, authorized=spec.autorizado, now=now),
                       spec, c) for spec, c in found), key=lambda t: t[0], reverse=True)

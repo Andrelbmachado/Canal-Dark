@@ -21,9 +21,12 @@ class FakeDrive:
     fail: dict[str, Exception] = field(default_factory=dict)  # nome do método → exceção lançada uma vez
     usage: DriveUsage | None = field(default_factory=lambda: DriveUsage(0, 15 * 1024**3))
     calls: list[tuple] = field(default_factory=list)  # (método, *argumentos) de cada chamada, em ordem
+    offline: bool = False  # Drive fora do ar (token vencido, sem rede): toda chamada falha até voltar a False
 
     def _call(self, method: str, *args) -> None:
         self.calls.append((method, *args))
+        if self.offline:
+            raise DriveError(f"rclone {method} falhou (código 1) depois de 3 tentativa(s): couldn't fetch token")
         exc = self.fail.pop(method, None)
         if exc is not None:
             raise exc

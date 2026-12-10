@@ -7,7 +7,9 @@ import feedparser
 import httpx
 
 TRENDS_RSS = "https://trends.google.com/trending/rss?geo={geo}"
-USER_AGENT = "Mozilla/5.0 (CanalDark; +https://github.com/Andrelbmachado/Canal-Dark)"
+# Um navegador comum: o pedido não leva link do repositório nem nome do projeto ou do dono
+USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
 RETRY_AFTER_FAILURE = 300.0  # depois de uma falha, espera 5 min antes de tentar a rede de novo
 TIMEOUT = 15.0
 
