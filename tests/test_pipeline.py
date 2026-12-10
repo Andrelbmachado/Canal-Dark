@@ -5,7 +5,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -155,6 +155,9 @@ def clip(tmp_path_factory) -> Path:
     return out
 
 
+_DiskUsage = namedtuple("_DiskUsage", "total used free")
+
+
 def fake_sources(monkeypatch, clip: Path) -> None:
     """3 candidatos com muitas views na última hora: nota >= URGENT_SCORE, então publicam fora dos horários."""
     async def list_candidates(spec, **kwargs):
@@ -175,9 +178,13 @@ def fake_sources(monkeypatch, clip: Path) -> None:
         await on_progress(100.0)
         return DownloadResult(video=video, info=info, capa=None, meta={"duration": 2.0})
 
+    def roomy_disk(path):  # o disco de quem roda os testes pode ter menos que DISK_FLOOR_GB livres
+        return _DiskUsage(total=500 * 10**9, used=100 * 10**9, free=400 * 10**9)
+
     monkeypatch.setattr(capture_stage, "list_candidates", list_candidates)
     monkeypatch.setattr(capture_stage, "trending_terms", trending_terms)
     monkeypatch.setattr(capture_stage, "download", download)
+    monkeypatch.setattr(capture_stage.shutil, "disk_usage", roomy_disk)
 
 
 @needs_ffmpeg
