@@ -276,6 +276,46 @@ async def test_cycle_survives_trends_failure(ctx):
     assert await cycle(ctx, lister({"busca: teste": [cand(1)]}), broken) == 1
 
 
+async def test_each_cycle_asks_the_sources_for_a_different_page(ctx, cfg_factory, monkeypatch):
+    """Pexels, Pixabay e a busca Creative Commons: a mesma pergunta a cada ciclo só traz a primeira página, que já foi
+    vista depois de alguns dias (o bebes_gatos secava em umas 2 semanas). A rotação sai do relógio, então um
+    reinício não a leva de volta à primeira página."""
+    ctx.keys = {"pexels": "P", "pixabay": "X"}
+    ctx.cfgs["teste"] = cfg_factory(fontes=[
+        {"tipo": "pexels", "busca": "cute cat"}, {"tipo": "pixabay", "busca": "kitten"},
+        {"tipo": "youtube_busca", "busca": "gatos fofos", "so_creative_commons": True}])
+    requests = []
+
+    def handler(request):  # uma página com um vídeo deitado: nenhum candidato, nem nova tentativa de página
+        requests.append(request)
+        if request.url.host == "api.pexels.com":
+            return httpx.Response(200, json={"videos": [{"id": 1, "url": "https://www.pexels.com/video/1/",
+                                                         "video_files": [{"width": 1920, "height": 1080,
+                                                                          "link": "https://v.pexels.com/1.mp4"}]}]})
+        return httpx.Response(200, json={"hits": [{"id": 9, "pageURL": "https://pixabay.com/videos/id-9/",
+                                                   "videos": {"large": {"url": "https://cdn.pixabay.com/9.mp4",
+                                                                        "width": 1920, "height": 1080}}}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(stage.httpx, "AsyncClient",
+                        lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    searched = []
+
+    async def extract(url, opts):
+        searched.append(url)
+        return {"entries": []}
+
+    monkeypatch.setattr(stage, "ytdlp_extractor", lambda cookies=None: extract)
+    for minutes in (0, 30):  # dois ciclos seguidos do canal
+        await capture_cycle(ctx, "teste", trends_fn=no_trends, now=NOW + timedelta(minutes=minutes))
+    pexels = [r.url.params.get("page") for r in requests if r.url.host == "api.pexels.com"]
+    pixabay = [r.url.params for r in requests if r.url.host == "pixabay.com"]
+    assert len(pexels) == 2 and pexels[0] != pexels[1]
+    assert len(pixabay) == 2 and pixabay[0].get("page") != pixabay[1].get("page")
+    assert {p.get("order") for p in pixabay} == {"latest"}  # o Pixabay manda os mais novos primeiro
+    assert len(searched) == 2 and searched[0] != searched[1]  # a busca Creative Commons muda o filtro de data
+
+
 async def test_cycle_passes_keys_and_channel_cookies_to_sources(ctx, cfg_factory, monkeypatch):
     ctx.keys = {"pexels": "CHAVE"}
     ctx.cfgs["teste"] = cfg_factory(cookies_navegador="chrome", fontes=[{"tipo": "pexels", "busca": "cute cat"}])

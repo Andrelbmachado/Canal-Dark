@@ -111,6 +111,13 @@ async def _drive_full(ctx: Ctx, channel: str) -> bool:
     return False
 
 
+def _cycle_number(now: datetime, every_min: int) -> int:
+    """O número do ciclo de captação, tirado do relógio: muda a cada ciclo e um reinício não o leva de volta a zero.
+
+    É ele que escolhe a página do Pexels e do Pixabay e o filtro de data da busca Creative Commons."""
+    return int(now.timestamp() // (max(1, every_min) * 60))
+
+
 async def _trends(trends_fn: Callable[..., Awaitable[list[str]]], geo: str) -> list[str]:
     """Os termos em alta; nunca lança. Roda em todo ciclo, mesmo quando a captação espera: é o que mantém em dia a
     lista "Em alta agora" do painel (o cache do trending_terms segura a rede em uma busca por hora)."""
@@ -147,11 +154,12 @@ async def capture_cycle(ctx: Ctx, channel: str, *, list_fn: Callable[..., Awaita
         return 0
 
     found: list[tuple[SourceSpec, Candidate]] = []
+    turn = _cycle_number(now, cfg.intervalo_captacao_min)
     async with httpx.AsyncClient() as client:
         extract = ytdlp_extractor(cfg.cookies_navegador)
         for spec in cfg.fontes:
             try:
-                listed = await list_fn(spec, client=client, extract=extract, keys=ctx.keys)
+                listed = await list_fn(spec, client=client, extract=extract, keys=ctx.keys, cycle=turn)
             except Exception as e:  # uma fonte quebrada não para as outras
                 await ctx.bus.log("captacao", f"[{channel}] não consegui ler a fonte {spec.rotulo()}: {e}", "aviso")
                 continue

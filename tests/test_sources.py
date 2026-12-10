@@ -234,7 +234,8 @@ async def test_pexels_picks_portrait_file():
                                       keys={"pexels": "CHAVE"})
     request, = requests
     assert (request.url.host, request.url.path) == ("api.pexels.com", "/videos/search")
-    assert dict(request.url.params) == {"query": "cute cat", "orientation": "portrait", "per_page": "30"}
+    assert dict(request.url.params) == {"query": "cute cat", "orientation": "portrait", "per_page": "30",
+                                        "page": "1"}
     assert request.headers["Authorization"] == "CHAVE"
     video, = found
     assert video.direto == "https://v.pexels.com/1-1080.mp4" and video.autor == "Ana · Pexels"
@@ -272,7 +273,8 @@ async def test_pixabay_parses_hits():
                                       keys={"pixabay": "CHAVE"})
     request, = requests
     assert (request.url.host, request.url.path) == ("pixabay.com", "/api/videos/")
-    assert dict(request.url.params) == {"key": "CHAVE", "q": "kitten", "per_page": "30", "safesearch": "true"}
+    assert dict(request.url.params) == {"key": "CHAVE", "q": "kitten", "per_page": "30", "safesearch": "true",
+                                        "order": "latest", "page": "1"}
     assert [c.url for c in found] == ["https://pixabay.com/videos/id-10/", "https://pixabay.com/videos/id-12/"]
     big, medium_only = found
     assert (big.direto, big.autor, big.views, big.capa, big.duracao, big.licenca, big.fonte) == (
@@ -305,6 +307,98 @@ async def test_pixabay_error_does_not_leak_the_key():
             await list_candidates(SourceSpec(tipo="pixabay", busca="kitten"), client=client,
                                   keys={"pixabay": "SEGREDO123"})
     assert "400" in str(info.value) and "SEGREDO123" not in str(info.value)
+
+
+# ---- rotação: cada ciclo pede uma página diferente ------------------------------------
+
+
+def recording(responses):
+    """Cliente HTTP falso que grava os pedidos e responde em ordem (o último se repete)."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        resp = responses.pop(0) if len(responses) > 1 else responses[0]
+        return resp() if callable(resp) else resp
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), requests
+
+
+@pytest.mark.parametrize("tipo,body", [("pexels", PEXELS), ("pixabay", PIXABAY)])
+async def test_pexels_and_pixabay_rotate_the_page_by_cycle(tipo, body):
+    client, requests = recording([httpx.Response(200, json=body)])
+    spec = SourceSpec(tipo=tipo, busca="cute cat")
+    async with client:
+        for cycle in (0, 1, sources.PAGES - 1, sources.PAGES):
+            await list_candidates(spec, client=client, keys={tipo: "CHAVE"}, cycle=cycle)
+    assert [r.url.params["page"] for r in requests] == ["1", "2", str(sources.PAGES), "1"]
+
+
+async def test_pexels_past_the_last_page_asks_a_page_that_exists():
+    empty = httpx.Response(200, json={"videos": [], "total_results": 40, "per_page": 30})
+    client, requests = recording([empty, httpx.Response(200, json=PEXELS)])
+    async with client:
+        found = await list_candidates(SourceSpec(tipo="pexels", busca="cat"), client=client, keys={"pexels": "K"},
+                                      cycle=5)
+    assert [r.url.params["page"] for r in requests] == ["6", "2"]  # 40 resultados: 2 páginas; 1 + 5 % 2 = 2
+    assert len(found) == 1
+
+
+async def test_pexels_without_results_asks_once():
+    client, requests = recording([httpx.Response(200, json={"videos": [], "total_results": 0})])
+    async with client:
+        assert await list_candidates(SourceSpec(tipo="pexels", busca="xyz"), client=client, keys={"pexels": "K"},
+                                     cycle=3) == []
+    assert len(requests) == 1
+
+
+async def test_pixabay_past_the_last_page_falls_back_to_the_first():
+    # O Pixabay responde 400 a uma página além do fim (e só deixa ver até 500 resultados)
+    out_of_range = httpx.Response(400, text='[ERROR 400] "page" is out of valid range.')
+    client, requests = recording([out_of_range, httpx.Response(200, json=PIXABAY)])
+    async with client:
+        found = await list_candidates(SourceSpec(tipo="pixabay", busca="kitten"), client=client,
+                                      keys={"pixabay": "CHAVE"}, cycle=7)
+    assert [r.url.params["page"] for r in requests] == ["8", "1"]
+    assert len(found) == 2
+
+
+async def test_pixabay_bad_key_on_a_later_page_still_fails_without_the_key():
+    client, requests = recording([httpx.Response(400, text="[ERROR 400] Invalid or missing API key")])
+    async with client:
+        with pytest.raises(SourceError) as info:
+            await list_candidates(SourceSpec(tipo="pixabay", busca="kitten"), client=client,
+                                  keys={"pixabay": "SEGREDO123"}, cycle=4)
+    assert len(requests) == 2 and "400" in str(info.value) and "SEGREDO123" not in str(info.value)
+
+
+@pytest.mark.parametrize("answer", [lambda: httpx.Response(503), lambda: httpx.Response(429)],
+                         ids=["fora do ar", "limite de pedidos"])
+async def test_pixabay_other_errors_on_a_later_page_are_not_asked_again(answer):
+    client, requests = recording([answer])
+    async with client:
+        with pytest.raises(SourceError, match="HTTP"):
+            await list_candidates(SourceSpec(tipo="pixabay", busca="kitten"), client=client,
+                                  keys={"pixabay": "CHAVE"}, cycle=4)
+    assert len(requests) == 1  # só o 400 de página além do fim volta à primeira
+
+
+def test_creative_commons_search_rotates_the_date_filter():
+    """Só "Creative Commons" é ordem de relevância sem data: sempre os mesmos 30. Com o filtro de data (esta
+    semana, este mês, este ano) junto, cada ciclo vê outra lista."""
+    cc = search("gatos fofos", so_creative_commons=True)
+    urls = [listing_url(cc, cycle=n) for n in range(5)]
+    assert [u.rsplit("&sp=", 1)[1] for u in urls] == ["EgIwAQ%3D%3D", "EgQIAzAB", "EgQIBDAB", "EgQIBTAB",
+                                                      "EgIwAQ%3D%3D"]
+    assert {listing_url(search(), cycle=n) for n in range(5)} == {listing_url(search())}  # a busca comum não muda
+
+
+async def test_ytdlp_listing_uses_the_cycle():
+    calls = []
+    async with offline() as client:
+        await list_candidates(search("gatos fofos", so_creative_commons=True), client=client,
+                              extract=fake_extractor({"entries": []}, calls), cycle=2)
+    assert calls[0][0].endswith("&sp=EgQIBDAB")
 
 
 @pytest.mark.parametrize("tipo,name", [("pexels", "Pexels"), ("pixabay", "Pixabay")])
