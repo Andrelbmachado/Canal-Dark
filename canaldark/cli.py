@@ -1,92 +1,322 @@
-"""Linha de comando do Canal Dark."""
+"""Linha de comando do Canal Dark: run, auth e servico."""
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import getpass
+import os
+import shutil
+import signal
+import socket
+import sys
+import threading
 from pathlib import Path
+
+import uvicorn
+
+NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok",
+         "pexels": "Pexels", "pixabay": "Pixabay"}
+KEY_SERVICES = ("pexels", "pixabay")
+ACCOUNT_HELP = "nome da conta, igual ao usado em `contas:` no YAML do canal"
+
+
+@contextlib.contextmanager
+def _signals(handler):
+    """Troca o tratamento do Ctrl+C e do SIGTERM enquanto o bloco roda (só dá na thread principal)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, old in previous.items():
+            signal.signal(sig, old)
+
+
+class _Server(uvicorn.Server):
+    """uvicorn.Server que, depois de desligar com Ctrl+C ou SIGTERM (o launchd), não relança o sinal.
+
+    Relançado, o SIGINT cancelaria a limpeza do `run` e o SIGTERM mataria o processo antes de parar o pipeline e
+    fechar o banco."""
+
+    @contextlib.contextmanager
+    def capture_signals(self):
+        with _signals(self.handle_exit):
+            yield
+
+
+def _error(msg: str) -> int:
+    print(f"erro: {msg}", file=sys.stderr)
+    return 1
+
+
+def _port(text: str) -> int:
+    port = int(text) if text.isdigit() else 0
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"porta inválida: {text} (use um número de 1 a 65535)")
+    return port
+
+
+# ---- run ----------------------------------------------------------------------------------------
+
+
+def _lock(data: Path):
+    """Trava dados/plataforma.lock enquanto a plataforma roda; None se outro processo já a travou.
+
+    Duas plataformas na mesma pasta brigariam pelos mesmos vídeos, e o recover da segunda devolveria à fila o
+    trabalho em andamento da primeira."""
+    import fcntl
+
+    handle = open(data / "plataforma.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _port_busy(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # como o uvicorn: uma porta em TIME_WAIT serve
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+async def _run(args) -> int:
+    root = Path(args.raiz).expanduser().resolve()
+    missing = [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    if missing:
+        return _error(f"{' e '.join(missing)} não encontrado: instale com `brew install ffmpeg-full` (Mac) "
+                      "ou `sudo apt install ffmpeg` (Linux)")
+    from canaldark.pipeline import Pipeline, build_ctx
+
+    try:
+        ctx = await build_ctx(root, dry_run=args.ensaio)
+    except (ValueError, OSError) as e:
+        return _error(f"não consegui carregar a configuração de {root}: {e}")
+    pipeline = lock = None
+    try:
+        if not ctx.cfgs:
+            return _error(f"nenhum canal em {root / 'canais'}/*.yaml")
+        port = args.porta or ctx.plat.porta
+        lock = _lock(ctx.data)
+        if lock is None:
+            return _error(f"a plataforma já está rodando nesta pasta ({root}); pare a outra antes "
+                          "(se ela é o serviço do Mac, rode `canaldark servico remover`)")
+        if _port_busy(port):
+            return _error(f"a porta {port} já está em uso: feche o programa que a usa ou escolha outra com --porta")
+        from canaldark.web.app import create_app
+
+        pipeline = Pipeline(ctx)
+        server = _Server(uvicorn.Config(create_app(pipeline, port), host="127.0.0.1", port=port,
+                                        log_level="warning", timeout_graceful_shutdown=3))
+        await pipeline.start()
+        mode = " (ensaio: nada é publicado de verdade)" if args.ensaio else ""
+        print(f"Canal Dark rodando: abra http://localhost:{port}{mode}", flush=True)
+        await server.serve()
+    finally:
+        with _signals(signal.SIG_IGN):  # a limpeza é curta e precisa fechar o banco: outro Ctrl+C espera por ela
+            if pipeline is not None:
+                await pipeline.stop()
+            await ctx.db.close()
+        if lock is not None:
+            lock.close()
+    return 0
+
+
+def _cmd_run(args) -> int:
+    return asyncio.run(_run(args))
+
+
+# ---- auth -----------------------------------------------------------------------------------------
+
+
+def _secret(prompt: str) -> str:
+    """Lê um token ou uma chave sem mostrar na tela."""
+    try:
+        value = getpass.getpass(prompt).strip()
+    except EOFError:
+        value = ""
+    if not value:
+        raise ValueError("nada foi colado")
+    return value
+
+
+def _auth_youtube(args) -> str:
+    from canaldark.publish import youtube
+
+    secret = Path(args.segredo).expanduser()
+    if not secret.is_file():
+        raise ValueError(f"o arquivo {secret} não existe: baixe o cliente OAuth (App para computador) no Google "
+                         "Cloud e salve nesse caminho, ou indique outro com --segredo (veja docs/contas.md)")
+    youtube.authorize(args.conta, secret)
+    return f"YouTube conectado: conta {args.conta}"
+
+
+def _auth_instagram(args) -> str:
+    from canaldark.publish import instagram
+
+    token = _secret("Cole o token de longa duração do Instagram (não aparece na tela): ")
+    return f"Instagram conectado: @{instagram.authorize(args.conta, token, args.ig_user_id)} (conta {args.conta})"
+
+
+def _auth_facebook(args) -> str:
+    from canaldark.publish import facebook
+
+    token = _secret("Cole o seu token de usuário do Facebook, de preferência o de longa duração "
+                    "(não aparece na tela): ")
+    return f"Facebook conectado: Página {facebook.authorize(args.conta, token, args.page_id)} (conta {args.conta})"
+
+
+def _auth_tiktok(args) -> str:
+    from canaldark.publish import tiktok
+
+    tiktok.authorize(args.conta, args.client_key, args.client_secret, port=args.porta_retorno)
+    return f"TikTok conectado: conta {args.conta}"
+
+
+def _auth_key(args) -> str:
+    from canaldark.pipeline import KEY_ENV, save_key
+
+    service, name = args.plataforma, NAMES[args.plataforma]
+    save_key(service, _secret(f"Cole a chave da API do {name} (não aparece na tela): "))
+    msg = f"Chave do {name} guardada no chaveiro do sistema; a plataforma usa a chave na próxima captação."
+    if os.environ.get(KEY_ENV[service], "").strip():
+        msg += f"\nAtenção: a variável {KEY_ENV[service]} está definida e vale no lugar da chave guardada."
+    return msg
+
+
+AUTH = {"youtube": _auth_youtube, "instagram": _auth_instagram, "facebook": _auth_facebook, "tiktok": _auth_tiktok,
+        "pexels": _auth_key, "pixabay": _auth_key}
+
+
+def _cmd_auth(args) -> int:
+    import httpx
+    from keyring.errors import KeyringError
+
+    from canaldark.publish.base import AuthExpired
+
+    name = NAMES[args.plataforma]
+    try:
+        print(AUTH[args.plataforma](args))
+    except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError) as e:
+        what = f"guardar a chave do {name}" if args.plataforma in KEY_SERVICES else f"conectar o {name} ({args.conta})"
+        return _error(f"não consegui {what}: {e}")
+    return 0
+
+
+# ---- servico -----------------------------------------------------------------------------------------
+
+
+def _cmd_service(args) -> int:
+    if sys.platform != "darwin":
+        return _error("o serviço usa o launchd do macOS; em outro sistema, deixe `canaldark run` rodando de outro "
+                      "jeito (por exemplo, com o systemd)")
+    from canaldark import service
+    from canaldark.config import load_platform
+
+    if args.acao == "remover":
+        try:
+            service.remove()
+        except OSError as e:
+            return _error(f"não consegui remover o serviço: {e}")
+        print("Serviço removido: a plataforma não liga mais sozinha com o Mac.")
+        return 0
+    repo = Path.cwd()
+    executable = repo / ".venv" / "bin" / "canaldark"
+    if not executable.is_file():
+        return _error(f"não achei {executable}: rode `canaldark servico instalar` na pasta do Canal Dark, depois de "
+                      "criar o .venv e instalar o pacote nele (veja o README)")
+    try:
+        port = args.porta or load_platform(repo / "plataforma.yaml").porta
+        path = service.install(repo, port, args.ensaio)
+    except (ValueError, RuntimeError, OSError) as e:
+        return _error(f"não consegui instalar o serviço: {e}")
+    mode = " (ensaio)" if args.ensaio else ""
+    print(f"Serviço instalado em {path}: a plataforma liga com o Mac e volta sozinha se cair.\n"
+          f"Painel: http://localhost:{port}{mode} · logs em {repo / 'dados' / 'plataforma.log'} e plataforma.err")
+    return 0
+
+
+# ---- argumentos ------------------------------------------------------------------------------------
+
+
+def _command(sub, name: str, text: str) -> argparse.ArgumentParser:
+    parser = sub.add_parser(name, help=text, description=text, add_help=False)
+    parser.add_argument("-h", "--help", action="help", help="mostra esta ajuda e sai")
+    return parser
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="canaldark", description="Canal Dark: Shorts/Reels automáticos")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    run = sub.add_parser("run", help="sobe captação, edição, publicação e o painel")
-    run.add_argument("--ensaio", action="store_true", help="faz tudo menos publicar de verdade")
-    run.add_argument("--porta", type=int, default=8000)
-    run.add_argument("--raiz", default=".", help="pasta com canais/, sons/ e dados/")
+    p = argparse.ArgumentParser(prog="canaldark", add_help=False,
+                                description="Canal Dark: plataforma local que capta, edita e publica Shorts e Reels "
+                                            "com crédito, só com scripts.")
+    p.add_argument("-h", "--help", action="help", help="mostra esta ajuda e sai")
+    sub = p.add_subparsers(dest="cmd", required=True, title="comandos")
 
-    auth = sub.add_parser("auth", help="conecta uma conta do YouTube ou do Instagram")
-    auth_sub = auth.add_subparsers(dest="plataforma", required=True)
-    yt = auth_sub.add_parser("youtube", help="abre o navegador para autorizar o upload no YouTube")
-    yt.add_argument("conta", help="nome da conta, igual ao usado em `contas:` no YAML do canal")
-    yt.add_argument("--segredo", default="dados/client_secret.json",
-                    help="arquivo OAuth baixado do Google Cloud (tipo: app para computador)")
-    ig = auth_sub.add_parser("instagram", help="guarda o token do Instagram no chaveiro do sistema")
-    ig.add_argument("conta", help="nome da conta, igual ao usado em `contas:` no YAML do canal")
-    ig.add_argument("--ig-user-id", required=True, help="ID numérico da conta profissional do Instagram")
+    run = _command(sub, "run", "sobe a captação, a edição, a publicação e o painel")
+    run.add_argument("--ensaio", action="store_true",
+                     help="faz tudo, inclusive o ciclo do Drive, mas copia os vídeos para dados/ensaio em vez de "
+                          "publicar")
+    run.add_argument("--porta", type=_port, metavar="N", help="porta do painel (padrão: a de plataforma.yaml, 8001)")
+    run.add_argument("--raiz", default=".", metavar="DIR",
+                     help="pasta com plataforma.yaml, canais/, estilos/, memes/ e dados/ (padrão: a pasta atual)")
+    run.set_defaults(handler=_cmd_run)
+
+    auth = _command(sub, "auth", "conecta uma conta do YouTube, Instagram, Facebook ou TikTok, ou guarda a chave do "
+                                 "Pexels ou do Pixabay")
+    nets = auth.add_subparsers(dest="plataforma", required=True, title="redes e chaves")
+    yt = _command(nets, "youtube", "abre o navegador para autorizar o envio de vídeos ao YouTube")
+    yt.add_argument("conta", help=ACCOUNT_HELP)
+    yt.add_argument("--segredo", default="dados/client_secret.json", metavar="ARQUIVO",
+                    help="cliente OAuth do Google Cloud, do tipo App para computador "
+                         "(padrão: dados/client_secret.json)")
+    ig = _command(nets, "instagram", "guarda o token de longa duração do Instagram (pedido sem aparecer na tela)")
+    ig.add_argument("conta", help=ACCOUNT_HELP)
+    ig.add_argument("--ig-user-id", required=True, metavar="ID", help="ID numérico da conta profissional do Instagram")
+    fb = _command(nets, "facebook", "troca o seu token de usuário (pedido sem aparecer na tela) pelo token da Página "
+                                    "e o guarda")
+    fb.add_argument("conta", help=ACCOUNT_HELP)
+    fb.add_argument("--page-id", required=True, metavar="ID", help="ID da Página do Facebook que publica os Reels")
+    tk = _command(nets, "tiktok", "abre o navegador para autorizar o app do TikTok "
+                                  "(retorno em http://localhost:N/callback)")
+    tk.add_argument("conta", help=ACCOUNT_HELP)
+    tk.add_argument("--client-key", required=True, metavar="K", help="client key do app no TikTok for Developers")
+    tk.add_argument("--client-secret", required=True, metavar="S", help="client secret do mesmo app")
+    tk.add_argument("--porta-retorno", type=_port, default=8765, metavar="N",
+                    help="porta do endereço de retorno registrado no app (padrão: 8765)")
+    for service in KEY_SERVICES:
+        _command(nets, service, f"guarda a chave da API do {NAMES[service]} no chaveiro do sistema "
+                                "(pedida sem aparecer na tela)")
+    auth.set_defaults(handler=_cmd_auth)
+
+    svc = _command(sub, "servico", "liga a plataforma junto com o Mac (LaunchAgent do macOS)")
+    actions = svc.add_subparsers(dest="acao", required=True, title="ações")
+    install = _command(actions, "instalar", "grava o LaunchAgent desta pasta e liga a plataforma: ela passa a ligar "
+                                            "com o Mac e volta sozinha se cair")
+    install.add_argument("--porta", type=_port, metavar="N",
+                         help="porta do painel (padrão: a de plataforma.yaml, 8001)")
+    install.add_argument("--ensaio", action="store_true",
+                         help="o serviço roda em ensaio: copia para dados/ensaio em vez de publicar")
+    _command(actions, "remover", "desliga a plataforma e apaga o LaunchAgent")
+    svc.set_defaults(handler=_cmd_service)
     return p
 
 
-def _auth(args) -> None:
-    if args.plataforma == "youtube":
-        from canaldark.publish.youtube import authorize
-
-        secret = Path(args.segredo)
-        if not secret.exists():
-            raise SystemExit(f"arquivo {secret} não encontrado; veja docs/contas.md")
-        authorize(args.conta, secret)
-        print(f"YouTube conectado: {args.conta}")
-    else:
-        from canaldark.publish.instagram import authorize
-
-        token = getpass.getpass("Cole o token de longa duração do Instagram: ").strip()
-        print(f"Instagram conectado: @{authorize(args.conta, token, args.ig_user_id)}")
-
-
-async def _run(args) -> None:
-    import os
-    import shutil
-
-    import uvicorn
-
-    from canaldark.config import load_channels, load_sounds
-    from canaldark.db import open_db
-    from canaldark.events import EventBus
-    from canaldark.pipeline import Pipeline
-    from canaldark.web.app import create_app
-
-    os.chdir(Path(args.raiz).expanduser())
-    if shutil.which("ffmpeg") is None:
-        raise SystemExit("FFmpeg não encontrado. Instale com `brew install ffmpeg-full` ou `sudo apt install ffmpeg`.")
-    try:
-        cfgs = load_channels(Path("canais"))
-    except ValueError as e:
-        raise SystemExit(str(e))
-    if not cfgs:
-        raise SystemExit("nenhum canal em canais/*.yaml")
-    Path("dados").mkdir(exist_ok=True)
-    db = await open_db(Path("dados/canaldark.db"))
-    bus = EventBus(db)
-    pipeline = Pipeline(db, bus, cfgs, load_sounds(Path("sons/catalogo.yaml")), root=Path("."), dry_run=args.ensaio)
-    server = uvicorn.Server(uvicorn.Config(create_app(pipeline, args.porta), host="127.0.0.1", port=args.porta,
-                                           log_level="warning", timeout_graceful_shutdown=3))
-    await pipeline.start()
-    print(f"Canal Dark rodando: abra http://localhost:{args.porta}" + (" (ensaio)" if args.ensaio else ""))
-    try:
-        await server.serve()
-    finally:
-        await pipeline.stop()
-        await db.close()
-
-
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.cmd == "auth":
-        _auth(args)
-    elif args.cmd == "run":
-        import asyncio
-
-        asyncio.run(_run(args))
+    try:
+        return args.handler(args)
+    except KeyboardInterrupt:
+        print("\ninterrompido", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
