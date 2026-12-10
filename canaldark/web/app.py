@@ -575,8 +575,10 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         await must_get(video_id)
         try:  # through the pipeline: a stop waits for an upload under way instead of cutting it with the request
             estado = await pipeline.publish_now(video_id)
-        except publish_stage.PublishBlocked as e:
+        except publish_stage.PublishBlocked as e:  # it could not start, or the video stays editado (what waits)
             raise HTTPException(409, str(e)) from None
+        except publish_stage.PublishFailed as e:  # the video went to erro
+            raise HTTPException(502, str(e)) from None
         return {"ok": True, "estado": estado.value}
 
     # ---- sources -----------------------------------------------------------------------------

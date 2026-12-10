@@ -610,7 +610,10 @@ async function publishNow(c, ev) {
   const b = ev.currentTarget;
   b.textContent = "Publicando…";
   const ok = await act(b, `/api/videos/${c.id}/publish-now`, null, "Publicação concluída");
-  if (!ok) b.textContent = "Publicar agora";
+  if (ok) return;
+  b.textContent = "Publicar agora";
+  refreshListsSoon();  // 409 e 502 também mudam o vídeo: o aviso diz o que saiu, o que espera ou o erro
+  refreshStateSoon();
 }
 
 function publications(pubs) {
@@ -665,8 +668,13 @@ async function openDetail(id) {
     after(await act(ev.currentTarget, `/api/videos/${id}/retry`, null, "Vai tentar de novo")) }, "Tentar de novo"));
   if (v.estado === "revisar") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) =>
     after(await act(ev.currentTarget, `/api/videos/${id}/approve`, null, "Aprovado")) }, "Aprovar"));
-  if (v.estado === "editado") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) =>
-    after(await act(ev.currentTarget, `/api/videos/${id}/publish-now`, null, "Publicação concluída")) }, "Publicar agora"));
+  if (v.estado === "editado") buttons.append(h("button", { type: "button", class: "primario", onclick: async (ev) => {
+    if (!await act(ev.currentTarget, `/api/videos/${id}/publish-now`, null, "Publicação concluída")) {
+      refreshListsSoon();  // 409 e 502 também mudam o vídeo: o aviso diz o que saiu, o que espera ou o erro
+      refreshStateSoon();
+    }
+    $("#detalhe").close();  // o que está aberto ficou velho; o cartão mostra o vídeo como ficou
+  } }, "Publicar agora"));
   if (canDiscard(v)) buttons.append(h("button", { type: "button", class: "perigo", onclick: async (ev) =>
     after(await discard(v, ev.currentTarget)) }, "Descartar"));
   put($("#detalhe-corpo"), h("div", { class: "detalhe" },

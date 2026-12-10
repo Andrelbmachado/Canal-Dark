@@ -44,6 +44,14 @@ class PublishBlocked(Exception):
     """`publish_now` refused; the message (in Portuguese) says why."""
 
 
+class PublishWaiting(PublishBlocked):
+    """`publish_now` ran, but the video stays editado: some destinations wait (a limit, an expired account, a stop)."""
+
+
+class PublishFailed(Exception):
+    """`publish_now` ran and the video went to erro; the message (in Portuguese) is the error."""
+
+
 class DryRunUploader:
     """`--ensaio`: copies the MP4 (and a .txt with the caption) to dados/ensaio instead of publishing."""
 
@@ -408,14 +416,41 @@ async def _final_seconds(video: Path) -> float | None:
 
 async def publish_video(ctx: Ctx, row: VideoRow) -> State:
     """Posts to every destination still pending; publicado when all are resolved, editado while some wait."""
+    return (await _attempt(ctx, row))[0]
+
+
+async def _attempt(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
+    """publish_video, plus why (in Portuguese) the outcome is not publicado: the error, or what waits."""
     try:
         return await _publish(ctx, row)
     except Exception as e:  # never let one video stop the queue
-        await _fail(ctx, row.id, f"falha na publicação: {e}")
-        return State.erro
+        msg = f"falha na publicação: {e}"
+        await _fail(ctx, row.id, msg)
+        return State.erro, msg
 
 
-async def _publish(ctx: Ctx, row: VideoRow) -> State:
+def _label(dest: Destination) -> str:
+    return f"{NAMES.get(dest.plataforma, dest.plataforma)} ({dest.conta})"
+
+
+def _held(ctx: Ctx, dest: Destination) -> str:
+    """Why a blocked account waits: expired until reconnected, or resting after a network limit."""
+    key = (dest.plataforma, dest.conta)
+    if key in ctx.paused_accounts:
+        return f"{_label(dest)}: conta expirada; reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
+    until = ctx.cooldown.get(key)
+    return f"{_label(dest)}: no limite da rede" + (f" até {until.astimezone(SP):%H:%M}" if until else "")
+
+
+def _summary(out: list[str], waits: list[str]) -> str:
+    """What "Publicar agora" tells the panel when the video stays editado."""
+    verb = "espera" if len(waits) == 1 else "esperam"
+    if out:
+        return f"saiu em {', '.join(out)}; ainda {verb}: {'; '.join(waits)}"
+    return f"nada saiu agora; {verb}: {'; '.join(waits)}"
+
+
+async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
     await ctx.bus.publish("video.estado", {"id": row.id, "estado": State.publicando.value})
     cfg = ctx.cfgs[row.canal]
     try:
@@ -432,7 +467,7 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
         await ctx.bus.publish("video.estado", {"id": row.id, "estado": State.editado.value})
         await ctx.bus.log("publicacao", f"[{row.canal}] nenhuma conta conectada para este vídeo; ele espera em editado",
                           "aviso", row.id)
-        return State.editado
+        return State.editado, "nenhuma conta conectada para os destinos deste vídeo"
     video = Path(row.caminho_final) if row.caminho_final else None
     if any(is_connected(d) for d in pending) and (video is None or not video.is_file()):
         raise RuntimeError(f"o arquivo final não está no disco: {row.caminho_final}")
@@ -440,18 +475,19 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
         ctx.get_uploader = real_uploaders(ctx)
     title = (row.manchete or row.titulo_origem)[:100]
     text = caption(row, cfg)
-    waiting = False
     posted = any(s in POSTED for s in done.values())
+    out = [_label(d) for d in dests if done.get(d.plataforma) in POSTED]  # where the video went, for the summary
+    waits: list[str] = []  # why each destination left for later waits
     skipped: list[str] = []  # why each destination of this pass was skipped
     seconds: list[float | None] = []  # the final's length, read once per pass and only for the Facebook
     for n, dest in enumerate(pending):
         if ctx.stop.is_set():  # a stop never starts another upload: the networks left get the video after the restart
             await transition(ctx.db, row.id, State.editado)
             await ctx.bus.publish("video.estado", {"id": row.id, "estado": State.editado.value})
-            await ctx.bus.log("publicacao", f"[{row.canal}] a plataforma está parando: as redes que faltam recebem o "
-                                            "vídeo quando ela voltar", video_id=row.id)
-            return State.editado
-        name = f"{NAMES.get(dest.plataforma, dest.plataforma)} ({dest.conta})"
+            stopping = "a plataforma está parando: as redes que faltam recebem o vídeo quando ela voltar"
+            await ctx.bus.log("publicacao", f"[{row.canal}] {stopping}", video_id=row.id)
+            return State.editado, stopping
+        name = _label(dest)
         if not is_connected(dest):
             await _record(ctx.db, row.id, dest, status="pulado", motivo="conta não conectada")
             await ctx.bus.log("publicacao", f"{name}: pulado, a conta não está conectada", "aviso", row.id)
@@ -468,11 +504,11 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
                 continue
         current = datetime.now(timezone.utc)
         if _blocked(ctx, dest, current):
-            waiting = True
+            waits.append(_held(ctx, dest))
             continue
         if await _limit_reached(ctx.db, dest, current):
             await ctx.bus.log("publicacao", f"{name}: limite de posts atingido; fica para depois", "aviso", row.id)
-            waiting = True
+            waits.append(f"{name}: limite de posts atingido")
             continue
         uploader = ctx.get_uploader(dest.plataforma, dest.conta)
         if uploader is None:
@@ -486,25 +522,31 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
                                        on_progress), name, row.id)
         except (AuthExpired, RetryLater) as e:  # refused before the network took the video
             await _hold(ctx, dest, name, e, row.id)
-            waiting = True
+            waits.append(f"{name}: {e}")
             continue
         except Exception as e:
-            await _fail(ctx, row.id, f"falha ao publicar no {name}: {e}")
-            return State.erro
+            msg = f"falha ao publicar no {name}: {e}"
+            await _fail(ctx, row.id, msg)
+            return State.erro, msg
         posted = True
+        out.append(name)
 
-    if not waiting and not posted:  # every destination skipped: publicado would archive a video that went nowhere
-        await _fail(ctx, row.id, f"o vídeo não saiu em nenhuma rede ({'; '.join(skipped)}); troque os destinos na aba "
-                                 "Publicação e clique em Tentar de novo")
-        return State.erro
-    final = State.editado if waiting else State.publicado
+    if not waits and not posted:  # every destination skipped: publicado would archive a video that went nowhere
+        msg = (f"o vídeo não saiu em nenhuma rede ({'; '.join(skipped)}); troque os destinos na aba Publicação e "
+               "clique em Tentar de novo")
+        await _fail(ctx, row.id, msg)
+        return State.erro, msg
+    final = State.editado if waits else State.publicado
     await transition(ctx.db, row.id, final)
     await ctx.bus.publish("video.estado", {"id": row.id, "estado": final.value})
-    return final
+    return final, _summary(out, waits) if waits else ""
 
 
 async def publish_now(ctx: Ctx, video_id: int, *, now: datetime | None = None) -> State:
-    """The "Publicar agora" button: ignores the slot, but not the election pause, the accounts or the limits."""
+    """The "Publicar agora" button: ignores the slot, but not the election pause, the accounts or the limits.
+
+    Returns publicado; raises PublishBlocked when it cannot start, PublishWaiting when the video stays editado and
+    PublishFailed when it went to erro, each with the reason in Portuguese for the panel."""
     now = now or datetime.now(SP)
     row = await get_video(ctx.db, video_id)
     if row is None:
@@ -523,7 +565,12 @@ async def publish_now(ctx: Ctx, video_id: int, *, now: datetime | None = None) -
     claimed = await claim(ctx.db, State.editado, State.publicando, video_id=video_id)
     if claimed is None:
         raise PublishBlocked("o vídeo saiu de editado antes de publicar")
-    return await publish_video(ctx, claimed)
+    estado, why = await _attempt(ctx, claimed)
+    if estado == State.erro:
+        raise PublishFailed(why)
+    if estado != State.publicado:
+        raise PublishWaiting(why)
+    return estado
 
 
 async def _idle(ctx: Ctx, seconds: float) -> None:

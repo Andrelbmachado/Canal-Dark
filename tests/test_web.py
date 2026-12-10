@@ -21,7 +21,7 @@ from canaldark.edit.layout import FONT
 from canaldark.models import PLATFORMS, State
 from canaldark.publish import stage as publish_stage
 from canaldark.publish import base as publish_base
-from canaldark.publish.base import AuthExpired, save_secret
+from canaldark.publish.base import AuthExpired, RetryLater, save_secret
 from canaldark.rules import SP
 from canaldark.web import app as webapp
 from canaldark.web.app import create_app
@@ -390,6 +390,39 @@ async def test_publish_now_in_ensaio_and_blocked(ctx, client, monkeypatch):
     other = await add(ctx.db, State.editado)
     r = client.post(f"/api/videos/{other}/publish-now")
     assert r.status_code == 409 and r.json() == {"detail": "pausa eleitoral: motivo qualquer"}
+
+
+async def test_publish_now_reports_a_failed_upload(ctx, client):
+    # R5.3: o envio falhou e o vídeo foi para erro; o painel não pode dizer "Publicação concluída"
+    uploaders(ctx, tiktok=[RuntimeError("TikTok respondeu 500")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert (r.status_code, r.json()) == (502, {"detail": "falha ao publicar no TikTok (teste): TikTok respondeu 500"})
+    assert (await get_video(ctx.db, vid)).estado == State.erro
+
+
+async def test_publish_now_says_what_still_waits(ctx, client):
+    # nenhuma rede aceitou o vídeo agora: ele continua em editado, e o painel diz o motivo de cada uma
+    uploaders(ctx, **{p: [RetryLater(f"limite do {p} atingido")] for p in PLATFORMS})
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert r.status_code == 409
+    assert r.json()["detail"] == ("nada saiu agora; esperam: YouTube (teste): limite do youtube atingido; "
+                                  "Instagram (teste): limite do instagram atingido; Facebook (teste): limite do "
+                                  "facebook atingido; TikTok (teste): limite do tiktok atingido")
+    assert (await get_video(ctx.db, vid)).estado == State.editado
+
+
+async def test_publish_now_says_where_it_went_and_what_waits(ctx, client):
+    uploaders(ctx, tiktok=[RetryLater("limite do TikTok atingido")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=1.0)
+    await with_files(ctx, vid)
+    r = client.post(f"/api/videos/{vid}/publish-now")
+    assert (r.status_code, r.json()) == (409, {"detail": "saiu em YouTube (teste), Instagram (teste), Facebook "
+                                                         "(teste); ainda espera: TikTok (teste): limite do TikTok "
+                                                         "atingido"})
 
 
 async def test_logged_reconnect_command_is_the_panels(ctx, client, vault):
