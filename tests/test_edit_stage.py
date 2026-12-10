@@ -62,6 +62,16 @@ def no_whisper(monkeypatch):
     monkeypatch.setattr(stage, "transcribe", unavailable)
 
 
+@pytest.fixture(autouse=True)
+def full_ffmpeg(monkeypatch):
+    """A etapa vê um FFmpeg com todos os filtros (como o ffmpeg-full), seja qual for o desta máquina; os testes do
+    FFmpeg sem a libass ou sem o zscale trocam isso."""
+    async def every(*names):
+        return True
+
+    monkeypatch.setattr(stage, "has_filters", every)
+
+
 @pytest.fixture
 def fast_render(monkeypatch):
     """Troca o FFmpeg do estilo por uma cópia da fonte: para testes da lógica da etapa, não do render."""
@@ -212,6 +222,40 @@ async def test_karaoke_with_words_writes_captions(ctx, clip, monkeypatch, fast_r
     row = await _editing(ctx, clip, estilo="karaoke")
     assert await edit_video(ctx, row) == State.editado
     assert "PESSOAL" in (ctx.data / "editados" / str(row.id) / "legendas.ass").read_text(encoding="utf-8")
+
+
+async def test_karaoke_without_libass_renders_without_captions(ctx, clip, monkeypatch):
+    # o `ffmpeg` do PATH sem a libass (o comum do Homebrew): a legenda fica de fora, o vídeo sai e o log diz por quê,
+    # em vez de o FFmpeg falhar com "No such filter" e o vídeo ir para erro a cada nova tentativa
+    transcribed, jobs = [], []
+
+    async def words(path):
+        transcribed.append(path)
+        return Transcript("olá pessoal", [WordTiming("olá", 0.1, 0.5), WordTiming("pessoal", 0.5, 1.0)])
+
+    async def no_libass(*names):
+        return "ass" not in names
+
+    async def render(job, on_progress):
+        jobs.append(job)
+        job.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(clip / "fonte.mp4", job.out)
+        return job.out
+
+    monkeypatch.setattr(stage, "transcribe", words)
+    monkeypatch.setattr(stage, "has_filters", no_libass)
+    monkeypatch.setattr(stage, "run_ffmpeg", render)
+    row = await _editing(ctx, clip, estilo="karaoke")
+    sub = ctx.bus.subscribe()
+    assert await edit_video(ctx, row) == State.editado
+    assert (await get_video(ctx.db, row.id)).estilo == "karaoke"
+    assert transcribed == []  # sem a libass, nem transcreve: a transcrição seria trabalho jogado fora
+    assert not (ctx.data / "editados" / str(row.id) / "legendas.ass").exists()
+    (job,) = jobs
+    assert "ass=" not in job.cmd[job.cmd.index("-filter_complex") + 1]
+    logs = [e["data"] for e in _drain(sub) if e["type"] == "log"]
+    warning = next(log for log in logs if "libass" in log["msg"])
+    assert warning["level"] == "aviso" and "ffmpeg-full" in warning["msg"] and "sem legenda" in warning["msg"]
 
 
 async def test_render_failure_goes_to_erro_with_queue(ctx, clip, monkeypatch):

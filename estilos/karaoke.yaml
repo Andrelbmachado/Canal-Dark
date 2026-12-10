@@ -1,5 +1,7 @@
 # Vídeo em tela cheia, faixa com o texto em cima e legenda palavra por palavra (a palavra atual
-# em amarelo). A legenda precisa do faster-whisper: pip install -e ".[ml]". Sem ele, sai sem legenda.
+# em amarelo). A legenda precisa do faster-whisper (pip install -e ".[ml]") e de um FFmpeg com a libass:
+# no Mac, o ffmpeg-full (o ffmpeg comum do Homebrew vem sem ela). Sem um dos dois, o vídeo sai sem legenda,
+# com um aviso no log.
 # Campos opcionais: cor_faixa, cor_texto, alinhamento (centro ou esquerda), fonte_min, fonte_max.
 rotulo: "Legenda karaokê"
 tipo: karaoke

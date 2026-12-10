@@ -284,6 +284,81 @@ async def test_karaoke_caption_survives_odd_paths(clips, tmp_path):
     assert len(yellow) > 200  # a palavra atual aparece em amarelo
 
 
+LISTING = """Filters:
+  T.. = Timeline support
+  .S. = Slice threading
+  ..C = Command support
+  A = Audio input/output
+  V = Video input/output
+  N = Dynamic number and/or type of input/output
+  | = Source or sink filter
+ ... abench            A->A       Benchmark part of a filtergraph.
+ TSC overlay           VV->V      Overlay a video source on top of the input.
+ ..C scale             V->V       Scale the input video size and/or convert the image format.
+ ... anullsrc          |->A       Null audio source, return empty audio frames.
+"""
+
+
+class _Listing:
+    """O `ffmpeg -filters` de um FFmpeg sem a libass; conta quantas vezes foi chamado."""
+
+    def __init__(self, text=LISTING, code=0):
+        self.text, self.code, self.calls = text, code, 0
+
+    async def __call__(self, *argv, **kwargs):
+        self.calls += 1
+        assert list(argv[1:]) == ["-hide_banner", "-filters"]
+        listing = self
+
+        class Proc:
+            returncode = listing.code
+
+            async def communicate(self):
+                return listing.text.encode(), b""
+
+        return Proc()
+
+
+async def test_filter_check_reads_the_listing_once(monkeypatch):
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", None)
+    listing = _Listing()
+    monkeypatch.setattr(render.asyncio, "create_subprocess_exec", listing)
+    assert await render.ffmpeg_filters() == {"abench", "overlay", "scale", "anullsrc"}
+    assert not await render.has_filters("ass")  # o FFmpeg comum do Homebrew: sem a libass
+    assert await render.has_filters("overlay", "scale")
+    assert not await render.has_filters("zscale", "scale")
+    assert listing.calls == 1  # a lista é lida uma vez só e fica guardada
+
+
+async def test_filter_check_that_cannot_read_assumes_the_filter_is_there(monkeypatch):
+    # sem a lista, nada muda em relação a antes: o render tenta, e um filtro que falte aparece no erro dele
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", None)
+    broken = _Listing(text="", code=1)
+    monkeypatch.setattr(render.asyncio, "create_subprocess_exec", broken)
+    assert await render.ffmpeg_filters() is None and await render.has_filters("ass")
+    assert await render.ffmpeg_filters() is None and broken.calls == 3  # nada fica guardado: cada chamada tenta
+
+    async def missing(*argv, **kwargs):
+        raise FileNotFoundError("ffmpeg")
+
+    monkeypatch.setattr(render.asyncio, "create_subprocess_exec", missing)
+    assert await render.has_filters("ass")
+
+
+@needs_ffmpeg
+async def test_filter_check_on_this_ffmpeg(monkeypatch):
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", None)
+    found = await render.ffmpeg_filters()
+    assert {"overlay", "scale", "pad", "tpad", "boxblur", "aresample", "anullsrc"} <= found
+    assert await render.ffmpeg_filters() is found
+
+
 def test_meme_without_clip_is_refused(tmp_path):
     from canaldark.edit.render import RenderError
 

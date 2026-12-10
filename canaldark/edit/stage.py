@@ -7,13 +7,15 @@ from canaldark.context import Ctx
 from canaldark.db import claim, recent_styles, transition, update_fields
 from canaldark.edit.cards import drawable
 from canaldark.edit.layout import FONT
-from canaldark.edit.render import RenderError, extract_frame, make_thumb, probe, run_ffmpeg
+from canaldark.edit.render import RenderError, extract_frame, has_filters, make_thumb, probe, run_ffmpeg
 from canaldark.edit.styles import FALLBACK_STYLE, StyleInputs, available_styles, choose_style, prepare_job
 from canaldark.edit.transcribe import TranscribeUnavailable, transcribe
 from canaldark.manchete import headline_for
 from canaldark.models import ChannelConfig, State, StylePreset, VideoRow, WordTiming
 
 IDLE_SLEEP = 3
+NO_LIBASS = ("o FFmpeg deste computador não tem a libass; o karaokê sai sem legenda. Para ter a legenda, instale o "
+             "ffmpeg-full (veja o README)")
 # usado só se estilos/faixa_cima.yaml sumir: o estilo de reserva precisa existir sempre
 _FALLBACK_PRESET = StylePreset(nome=FALLBACK_STYLE, rotulo="Faixa em cima", tipo="faixa_cima", fonte_min=60,
                                fonte_max=72)
@@ -58,6 +60,9 @@ async def _pick_style(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, rng: random.R
 
 
 async def _words(ctx: Ctx, row: VideoRow, src: Path) -> list[WordTiming]:
+    if not await has_filters("ass"):  # sem o filtro, o FFmpeg recusaria o render inteiro: nem transcreve
+        await ctx.bus.log("edicao", NO_LIBASS, "aviso", row.id)
+        return []
     try:
         return (await transcribe(src)).words
     except TranscribeUnavailable as e:

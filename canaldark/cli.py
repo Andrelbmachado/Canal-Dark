@@ -52,6 +52,10 @@ def _error(msg: str) -> int:
     return 1
 
 
+def _warn(msg: str) -> None:
+    print(f"aviso: {msg}", file=sys.stderr, flush=True)
+
+
 def _port(text: str) -> int:
     port = int(text) if text.isdigit() else 0
     if not 1 <= port <= 65535:
@@ -114,8 +118,12 @@ async def _run(args) -> int:
                           "(se ela é o serviço do Mac, rode `canaldark servico remover`)")
         if _port_busy(port):
             return _error(f"a porta {port} já está em uso: feche o programa que a usa ou escolha outra com --porta")
+        from canaldark.edit.render import has_filters
         from canaldark.web.app import create_app
 
+        if not await has_filters("ass"):  # o `ffmpeg` comum do Homebrew, por exemplo fora do PATH do ffmpeg-full
+            _warn("o FFmpeg deste computador não tem a libass: o karaokê sai sem legenda. Instale o ffmpeg-full "
+                  "(veja o README)")
         pipeline = Pipeline(ctx)
         server = _Server(uvicorn.Config(create_app(pipeline, port), host="127.0.0.1", port=port,
                                         log_level="warning", timeout_graceful_shutdown=3))

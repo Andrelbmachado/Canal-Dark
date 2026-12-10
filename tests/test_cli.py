@@ -166,6 +166,21 @@ def test_run_without_ffmpeg_exits_1(tmp_path, fake_web, monkeypatch, capsys):
     assert "config" not in fake_web and not (root / "dados").exists()
 
 
+@pytest.mark.parametrize("filters,warned", [({"overlay", "scale"}, True), ({"overlay", "scale", "ass"}, False)],
+                         ids=["sem-libass", "com-libass"])
+def test_run_warns_when_ffmpeg_has_no_libass(tmp_path, fake_web, monkeypatch, capsys, filters, warned):
+    """O `ffmpeg` do PATH sem a libass (o comum do Homebrew, fora do PATH do ffmpeg-full): o karaokê sai sem legenda,
+    e o `run` avisa logo na partida, com o remédio."""
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", frozenset(filters))
+    assert cli.main(["run", "--raiz", str(make_root(tmp_path, free_port())), "--ensaio"]) == 0
+    err = capsys.readouterr().err
+    assert ("aviso: o FFmpeg deste computador não tem a libass" in err) == warned
+    if warned:
+        assert "o karaokê sai sem legenda" in err and "ffmpeg-full" in err
+
+
 @pytest.mark.parametrize("drive,code", [("{tipo: rclone, remote: 'gdrive:'}", 1), ("{tipo: pasta}", 0)],
                          ids=["rclone", "pasta"])
 def test_run_with_the_rclone_drive_needs_rclone(tmp_path, fake_web, monkeypatch, capsys, drive, code):
