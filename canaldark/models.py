@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class State(str, Enum):
@@ -75,10 +75,16 @@ class VideoRow(BaseModel):
 
 # ---- Configuração -----------------------------------------------------------
 
+# Os YAML de configuração são escritos à mão: uma chave com erro de digitação é recusada em vez de carregar calada
+# com o valor padrão (a revisão pedida que não acontece, os originais do Drive apagados).
+STRICT = ConfigDict(extra="forbid")
+
 _URL_SOURCES = ("youtube_canal", "tiktok_perfil", "instagram_perfil")
 
 
 class SourceSpec(BaseModel):
+    model_config = STRICT
+
     tipo: Literal["youtube_canal", "youtube_busca", "tiktok_perfil", "instagram_perfil", "pexels", "pixabay"]
     url: str | None = None
     busca: str | None = None
@@ -108,19 +114,21 @@ class SourceSpec(BaseModel):
 
 
 class ChannelConfig(BaseModel):
+    model_config = STRICT
+
     id: str
     nome: str
-    intervalo_captacao_min: int = 30
-    captar_por_dia: int = 20
-    estoque_max: int = 60
+    intervalo_captacao_min: int = Field(30, ge=1)
+    captar_por_dia: int = Field(20, ge=1)
+    estoque_max: int = Field(60, ge=1)
     fontes: list[SourceSpec]
     palavras_chave: list[str] = Field(default_factory=list)
     palavras_proibidas: list[str] = Field(default_factory=list)
     estilos: dict[Tone, dict[str, float]]
     manchete_padrao: list[str]
     texto_base: str = ""
-    horarios: list[str]
-    max_por_dia: int = 4
+    horarios: list[str] = Field(min_length=1)  # sem horário, o canal nunca publica
+    max_por_dia: int = Field(4, ge=1)
     contas: dict[Platform, str] = Field(default_factory=dict)
     hashtags: list[str] = Field(default_factory=list)
     regras: Literal["padrao", "politica"] = "padrao"
@@ -159,22 +167,28 @@ class ChannelConfig(BaseModel):
 
 
 class DriveConfig(BaseModel):
+    model_config = STRICT
+
     tipo: Literal["pasta", "rclone"] = "pasta"
     remote: str = "gdrive:"
     pasta: str = "CanalDark"
     pasta_local: str = "dados/drive"
     manter_originais: bool = False
-    limite_uso: float = 0.9
+    limite_uso: float = Field(0.9, gt=0, le=1)
 
 
 class PlatformConfig(BaseModel):
-    porta: int = 8001
-    pacote: int = 15
+    model_config = STRICT
+
+    porta: int = Field(8001, ge=1, le=65535)
+    pacote: int = Field(15, ge=1)  # com 0, a Edição nunca desceria um pacote
     drive: DriveConfig = Field(default_factory=DriveConfig)
     tendencias_geo: str = "BR"
 
 
 class StylePreset(BaseModel):
+    model_config = STRICT
+
     nome: str
     rotulo: str
     tipo: Literal["faixa_cima", "faixa_dupla", "comentario", "borrado", "karaoke", "meme"]
@@ -193,6 +207,8 @@ class StylePreset(BaseModel):
 
 
 class MemeTemplate(BaseModel):
+    model_config = STRICT
+
     nome: str
     clipe: str
     imagem_em: Literal["cima", "baixo"] = "cima"

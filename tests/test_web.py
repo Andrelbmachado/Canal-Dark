@@ -547,6 +547,8 @@ async def test_sources_add_toggle_move_delete(ctx, client, tmp_path):
     for bad in ({**new, "url": ""}, {**new, "url": "@SemLink"}, {**new, "tipo": "orkut"}, new):
         r = client.post("/api/sources", json=bad)  # o último repete uma fonte que já existe
         assert r.status_code == 422 and isinstance(r.json()["detail"], str)
+    r = client.post("/api/sources", json={**new, "url": "https://www.youtube.com/@Outro", "tons": "meme"})
+    assert (r.status_code, r.json()) == (422, {"detail": "tons: campo desconhecido"})  # como no YAML (R4.3)
     assert jogos.read_text(encoding="utf-8") == before
 
     r = client.patch("/api/sources", json={"channel": "jogos", "index": 3, "autorizado": True, "tom": "serio"})

@@ -281,6 +281,8 @@ def _validation_message(errors: list[dict]) -> str:
     kind, info = err.get("type", ""), err.get("ctx") or {}
     if kind == "missing":
         msg = "campo obrigatório"
+    elif kind == "extra_forbidden":  # the source models refuse unknown keys, like the YAML they are written to
+        msg = "campo desconhecido"
     elif kind == "value_error" and "error" in info:  # our own validators already speak Portuguese
         msg = str(info["error"])
     elif kind == "literal_error":
