@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 dados/
 .pytest_cache/
+# clipes dos memes: cada um coloca os seus (não vão para o repositório)
+memes/*.mp4

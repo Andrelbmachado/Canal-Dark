@@ -73,12 +73,12 @@ O v2 roda numa pasta própria, ao lado do v1. O v1 continua na pasta antiga, na 
    uv python install 3.12
    uv venv --seed --python 3.12 .venv
    source .venv/bin/activate
-   pip install -e ".[ml]" "yt-dlp[default]"
+   pip install -e ".[ml]"
    chflags nohidden .venv/lib/python3.12/site-packages/*.pth
    canaldark --help
    ```
    - O `[ml]` traz o faster-whisper, só para a legenda do karaokê. Sem ele tudo funciona, e o karaokê sai sem legenda, com um aviso no log. Na primeira legenda, ele baixa o modelo `small` (algumas centenas de MB).
-   - O `yt-dlp[default]` traz o `yt-dlp-ejs`, que o yt-dlp usa junto com o Deno no YouTube.
+   - O pacote já pede o `yt-dlp[default]`, que traz o `yt-dlp-ejs`: o yt-dlp usa ele junto com o Deno no YouTube.
    - O `chflags` evita o erro `No module named 'canaldark'`: o macOS às vezes marca os arquivos `.pth` do `.venv` como ocultos, e o Python não lê `.pth` oculto. Se o erro voltar depois de reinstalar, rode o `chflags` outra vez.
 
 Em todo terminal novo, entre na pasta e ative o `.venv`: `cd ~/caminho/do/canal-dark-v2 && source .venv/bin/activate`.
@@ -87,7 +87,7 @@ Para atualizar o v2 depois, pare a plataforma e rode:
 ```bash
 git fetch origin feat/v1
 git switch --detach origin/feat/v1
-pip install -U -e ".[ml]" "yt-dlp[default]"
+pip install -U -e ".[ml]"
 chflags nohidden .venv/lib/python3.12/site-packages/*.pth
 ```
 

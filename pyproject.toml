@@ -9,7 +9,7 @@ description = "Pipeline local e gratuito de Shorts/Reels com painel ao vivo"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi", "uvicorn[standard]", "aiosqlite", "pydantic>=2", "pyyaml", "feedparser",
-  "httpx", "yt-dlp", "google-api-python-client", "google-auth-oauthlib",
+  "httpx", "yt-dlp[default]", "google-api-python-client", "google-auth-oauthlib",
   "keyring", "pillow",
 ]
 
