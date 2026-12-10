@@ -613,6 +613,16 @@ async def test_pause_resume_and_expired_accounts(ctx, pipe, client):
     assert pipe.paused == {} and ctx.paused_accounts == set()
 
 
+async def test_a_pause_that_could_not_be_saved_is_warned_in_the_log(ctx, pipe, client, monkeypatch):
+    problem = "não consegui gravar dados/pausas.json (disco cheio): as pausas valem até a plataforma reiniciar"
+    monkeypatch.setattr(pipe, "pause", lambda *a, **k: problem)
+    monkeypatch.setattr(pipe, "resume", lambda *a, **k: problem)
+    assert client.post("/api/pause", json={"stage": "publicacao"}).status_code == 200
+    assert client.post("/api/resume", json={"stage": "publicacao"}).status_code == 200
+    warned = [e["data"] for e in await ctx.bus.recent_logs(20) if e["data"]["msg"] == problem]
+    assert [(d["stage"], d["level"]) for d in warned] == [("sistema", "aviso"), ("sistema", "aviso")]
+
+
 # ---- descarte, mídia, guarda local, WebSocket ----------------------------------------
 
 

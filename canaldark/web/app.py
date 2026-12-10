@@ -25,6 +25,7 @@ from canaldark.drive import CAPTADOS, pasta
 from canaldark.edit.layout import FONT
 from canaldark.edit.styles import available_styles
 from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, State, Tone, VideoRow
+from canaldark.pipeline import describe_pause
 from canaldark.publish import stage as publish_stage
 from canaldark.publish.base import account_status, reconnect_command
 from canaldark.publish.schedule import next_slot
@@ -33,7 +34,6 @@ from canaldark.rules import SP
 STATIC = Path(__file__).parent / "static"
 TABS = ("captacao", "edicao", "publicacao")
 Tab = Literal["captacao", "edicao", "publicacao"]
-STAGE_LABEL = {"captacao": "captação", "edicao": "edição", "publicacao": "publicação"}
 NO_CACHE = {"Cache-Control": "no-cache"}  # on the Mac the browser kept serving stale panel files
 DRIVE_TIMEOUT = 2.0  # /api/state never waits longer than this for the Drive usage
 DRIVE_CACHE_SECONDS = 60.0
@@ -298,16 +298,6 @@ def _validation_message(errors: list[dict]) -> str:
     else:
         msg = "valor inválido"
     return f"{where}: {msg}" if where else msg
-
-
-def _scope(channel: str | None, stage: str | None) -> str:
-    if channel and stage:
-        return f"a {STAGE_LABEL[stage]} de {channel}"
-    if channel:
-        return f"o canal {channel}"
-    if stage:
-        return f"a {STAGE_LABEL[stage]} em todos os canais"
-    return "tudo"
 
 
 def _source_dict(index: int, spec: SourceSpec) -> dict:
@@ -698,22 +688,25 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         until = None
         if body.until is not None:  # a time without timezone means São Paulo time
             until = body.until.replace(tzinfo=SP) if body.until.tzinfo is None else body.until.astimezone(SP)
-        pipeline.pause(body.channel, body.stage, until)
-        await ctx.bus.log("sistema", f"pausado: {_scope(body.channel, body.stage)}"
-                                     + (f" até {until:%d/%m %H:%M}" if until else ""))
+        problem = pipeline.pause(body.channel, body.stage, until)
+        await ctx.bus.log("sistema", f"pausado: {describe_pause(body.channel, body.stage, until)}")
+        if problem:  # a pausa vale, mas não foi gravada para depois de um reinício
+            await ctx.bus.log("sistema", problem, "aviso")
         return {"ok": True}
 
     @app.post("/api/resume")
     async def resume(body: PauseBody):
         if body.channel is not None:
             must_channel(body.channel)
-        pipeline.resume(body.channel, body.stage)
-        msg = f"retomado: {_scope(body.channel, body.stage)}"
+        problem = pipeline.resume(body.channel, body.stage)
+        msg = f"retomado: {describe_pause(body.channel, body.stage)}"
         if body.channel is None and body.stage is None and ctx.paused_accounts:
             names = ", ".join(f"{p}:{a}" for p, a in sorted(ctx.paused_accounts))
             ctx.paused_accounts.clear()  # "Retomar tudo" also tries the accounts whose token had expired
             msg += f"; as contas {names} voltam a ser tentadas"
         await ctx.bus.log("sistema", msg)
+        if problem:
+            await ctx.bus.log("sistema", problem, "aviso")
         return {"ok": True}
 
     # ---- files ------------------------------------------------------------------------------
