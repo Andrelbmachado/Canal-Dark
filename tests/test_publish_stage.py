@@ -13,7 +13,8 @@ from canaldark.db import claim, get_video, insert_video, now_iso, recover, trans
 from canaldark.drive import DriveError
 from canaldark.models import PLATFORMS, Destination, DriveConfig, PlatformConfig, State, VideoRow
 from canaldark.publish import stage
-from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status, save_secret
+from canaldark.publish.base import (AuthExpired, PublishResult, RetryLater, account_status, reconnect_command,
+                                   save_secret)
 from canaldark.publish.facebook import FacebookUploader
 from canaldark.publish.instagram import InstagramUploader
 from canaldark.publish.stage import (PublishBlocked, archive_video, caption, claim_due, destinations, publish_now,
@@ -21,6 +22,7 @@ from canaldark.publish.stage import (PublishBlocked, archive_video, caption, cla
 from canaldark.publish.tiktok import TikTokUploader
 from canaldark.publish.youtube import YouTubeUploader
 from canaldark.rules import SP
+from tests.fakes.uploader import uploaders
 
 
 class MemoryKeyring(KeyringBackend):
@@ -58,36 +60,6 @@ def vault():
 def connect(*platforms: str, account: str = "teste") -> None:
     for p in platforms:
         save_secret(p, account, {"token": "x"})
-
-
-class FakeUploader:
-    """Uploader falso: cada item de `fails` é usado numa chamada (None = sucesso)."""
-
-    def __init__(self, *fails, status: str = "publicado"):
-        self.fails, self.status, self.calls = list(fails), status, []
-
-    async def upload(self, video, title, description, tags, on_progress, synthetic=False):
-        self.calls.append({"video": Path(video), "title": title, "description": description, "tags": list(tags),
-                           "synthetic": synthetic})
-        if self.fails:
-            exc = self.fails.pop(0)
-            if exc is not None:
-                raise exc
-        await on_progress(100)
-        n = len(self.calls)
-        return PublishResult(id_externo=f"id{n}", url=f"https://exemplo/{n}", status=self.status)
-
-
-def uploaders(ctx, asked: list | None = None, **fails) -> dict[str, FakeUploader]:
-    ups = {p: FakeUploader(*fails.get(p, ())) for p in PLATFORMS}
-
-    def get(platform, account):
-        if asked is not None:
-            asked.append((platform, account))
-        return ups[platform]
-
-    ctx.get_uploader = get
-    return ups
 
 
 async def seed(ctx, n: int = 0, *, nota: float = 20.0, final: bool = True, **fields) -> int:
@@ -529,6 +501,7 @@ async def test_worker_warns_once_when_no_account_is_connected(ctx, vault, monkey
     await _run(ctx, stage.publish_worker, until=never, timeout=0.3)
     warnings = [m for m in await log_messages(ctx) if "nenhuma conta conectada" in m]
     assert len(warnings) == 1 and "teste" in warnings[0]
+    assert all(f"`{reconnect_command(p, 'teste')}`" in warnings[0] for p in PLATFORMS)  # os comandos do quadro Contas
 
 
 async def test_archive_worker_respects_paused_channel(ctx, monkeypatch):

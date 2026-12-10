@@ -8,6 +8,14 @@ from typing import Literal, Protocol
 import keyring
 
 SERVICE = "canaldark"
+# what `canaldark auth <network> <account>` also needs; "…" stands for the value the user fills in
+AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
+             "tiktok": " --client-key … --client-secret …"}
+
+
+def reconnect_command(platform: str, account: str) -> str:
+    """The command that connects platform:account again: the one the panel shows and the log asks to run."""
+    return f"canaldark auth {platform} {account}{AUTH_ARGS.get(platform, '')}"
 
 
 class AuthExpired(Exception):

@@ -26,7 +26,7 @@ from canaldark.edit.layout import FONT
 from canaldark.edit.styles import available_styles
 from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, State, Tone, VideoRow
 from canaldark.publish import stage as publish_stage
-from canaldark.publish.base import account_status
+from canaldark.publish.base import account_status, reconnect_command
 from canaldark.publish.schedule import next_slot
 from canaldark.rules import SP
 
@@ -48,8 +48,6 @@ REDO_FROM = (S.editado, S.revisar)
 RETRY_LABEL = {S.descoberto: "o download", S.baixado: "o envio ao Drive", S.separado: "a descida do Drive",
                S.pronto: "a edição", S.editado: "a publicação", S.publicado: "o arquivamento"}
 URL_SOURCES = ("youtube_canal", "tiktok_perfil", "instagram_perfil")
-AUTH_ARGS = {"youtube": "", "instagram": " --ig-user-id …", "facebook": " --page-id …",
-             "tiktok": " --client-key … --client-secret …"}
 HTTP_PT = {"Not Found": "não encontrado", "Method Not Allowed": "método não permitido",
            "Internal Server Error": "erro interno"}
 
@@ -684,7 +682,7 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
             else:  # in a dry run an account without a token still "publishes" to dados/ensaio
                 status = "ensaio" if ctx.dry_run else "falta"
             out[platform].append({"conta": account, "status": status,
-                                  "comando": f"canaldark auth {platform} {account}{AUTH_ARGS[platform]}"})
+                                  "comando": reconnect_command(platform, account)})
         return out
 
     # ---- pause, resume ------------------------------------------------------------------------

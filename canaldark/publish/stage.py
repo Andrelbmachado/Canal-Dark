@@ -12,7 +12,7 @@ from canaldark.context import Ctx
 from canaldark.db import claim, get_video, now_iso, transition, update_fields
 from canaldark.drive import CAPTADOS, PUBLICADOS, USADOS, DriveError, pasta
 from canaldark.models import ChannelConfig, Destination, State, VideoRow
-from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status
+from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status, reconnect_command
 from canaldark.publish.facebook import FB_DAILY_CAP, FacebookUploader
 from canaldark.publish.instagram import IG_DAILY_CAP, InstagramUploader
 from canaldark.publish.schedule import next_slot
@@ -337,8 +337,8 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
             res = await uploader.upload(video, title, text, cfg.hashtags, on_progress, synthetic=False)
         except AuthExpired as e:
             ctx.paused_accounts.add((dest.plataforma, dest.conta))
-            await ctx.bus.log("publicacao", f"{name}: {e} — reconecte com `canaldark auth {dest.plataforma} "
-                                            f"{dest.conta}`", "aviso", row.id)
+            await ctx.bus.log("publicacao", f"{name}: {e} — reconecte com "
+                                            f"`{reconnect_command(dest.plataforma, dest.conta)}`", "aviso", row.id)
             waiting = True
             continue
         except RetryLater as e:
@@ -412,9 +412,13 @@ async def _warn_unconnected(ctx: Ctx, warned: set[str]) -> None:
             warned.discard(channel)
         elif channel not in warned:
             warned.add(channel)
-            accounts = ", ".join(f"{p}:{c}" for p, c in cfg.contas.items()) or "nenhuma em contas:"
-            await ctx.bus.log("publicacao", f"[{channel}] nenhuma conta conectada ({accounts}): a publicação do canal "
-                                            f"fica em pausa até você rodar `canaldark auth`", "aviso")
+            if cfg.contas:
+                commands = ", ".join(f"`{reconnect_command(p, c)}`" for p, c in cfg.contas.items())
+                how = f"até você conectar uma delas: {commands}"
+            else:
+                how = "até você pôr as contas em `contas:` no YAML do canal e conectá-las com `canaldark auth`"
+            await ctx.bus.log("publicacao", f"[{channel}] nenhuma conta conectada: a publicação do canal fica em pausa "
+                                            f"{how}", "aviso")
 
 
 async def publish_worker(ctx: Ctx) -> None:

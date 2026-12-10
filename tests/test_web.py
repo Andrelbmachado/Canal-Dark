@@ -20,11 +20,13 @@ from canaldark.drive import DriveError, DriveUsage
 from canaldark.edit.layout import FONT
 from canaldark.models import PLATFORMS, State
 from canaldark.publish import stage as publish_stage
-from canaldark.publish.base import save_secret
+from canaldark.publish import base as publish_base
+from canaldark.publish.base import AuthExpired, save_secret
 from canaldark.rules import SP
 from canaldark.web import app as webapp
 from canaldark.web.app import create_app
 from tests.fakes.drive import FakeDrive
+from tests.fakes.uploader import uploaders
 
 with warnings.catch_warnings():  # o TestClient do Starlette prefere o pacote httpx2, que não está no venv
     warnings.simplefilter("ignore")
@@ -385,6 +387,22 @@ async def test_publish_now_in_ensaio_and_blocked(ctx, client, monkeypatch):
     other = await add(ctx.db, State.editado)
     r = client.post(f"/api/videos/{other}/publish-now")
     assert r.status_code == 409 and r.json() == {"detail": "pausa eleitoral: motivo qualquer"}
+
+
+async def test_logged_reconnect_command_is_the_panels(ctx, client, vault):
+    # o log de um token vencido manda rodar o mesmo comando do quadro Contas, com as opções que cada rede pede
+    ctx.dry_run = False
+    for platform in PLATFORMS:
+        save_secret(platform, "teste", {"token": "x"})
+    uploaders(ctx, tiktok=[AuthExpired("token do TikTok (teste) recusado")])
+    vid = await add(ctx.db, State.editado, manchete="Olha", nota=20.0)
+    await with_files(ctx, vid)
+    client.post(f"/api/videos/{vid}/publish-now")
+
+    panel = client.get("/api/accounts").json()["tiktok"][0]["comando"]
+    logged = [e["data"]["msg"] for e in await ctx.bus.recent_logs(100) if "TikTok (teste)" in e["data"]["msg"]]
+    assert any(f"reconecte com `{panel}`" in msg for msg in logged), logged
+    assert panel == publish_base.reconnect_command("tiktok", "teste") and "--client-key" in panel
 
 
 async def test_accounts_status(ctx, client, vault, cfg_factory):
