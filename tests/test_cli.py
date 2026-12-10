@@ -159,6 +159,31 @@ def test_run_port_flag_wins_over_platform_file(tmp_path, fake_web):
     assert not fake_web["pipeline"].ctx.dry_run
 
 
+def test_run_says_the_stop_can_wait_for_an_upload(tmp_path, fake_web, monkeypatch, capsys):
+    # a parada espera um envio em andamento terminar, com outro Ctrl+C ignorado: sem aviso, o terminal parece travado
+    import signal
+
+    from canaldark.pipeline import Pipeline
+
+    stop, seen = Pipeline.stop, []
+
+    async def stopping(self):
+        seen.append((capsys.readouterr().out, signal.getsignal(signal.SIGINT)))  # o terminal quando a parada começa
+        await stop(self)
+
+    monkeypatch.setattr(Pipeline, "stop", stopping)
+    root = make_root(tmp_path, free_port())
+    assert cli.main(["run", "--raiz", str(root)]) == 0
+    [(out, sigint)] = seen
+    assert out.startswith("Canal Dark rodando")
+    assert out.endswith("Parando a plataforma: se um vídeo estiver sendo enviado, espero até 2 min para o envio "
+                        "terminar.\n")
+    assert sigint is signal.SIG_IGN
+    (root / "canais" / "teste.yaml").unlink()
+    assert cli.main(["run", "--raiz", str(root)]) == 1
+    assert "Parando" not in capsys.readouterr().out  # nada ligou, nada a parar
+
+
 def test_run_without_ffmpeg_exits_1(tmp_path, fake_web, monkeypatch, capsys):
     root = make_root(tmp_path, free_port())
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)

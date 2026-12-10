@@ -137,8 +137,14 @@ async def _run(args) -> int:
         print(f"Canal Dark rodando: abra http://localhost:{port}{mode}", flush=True)
         await server.serve()
     finally:
-        with _signals(signal.SIG_IGN):  # a limpeza é curta e precisa fechar o banco: outro Ctrl+C espera por ela
+        # A parada não é curta: um envio em andamento termina antes (até UPLOAD_GRACE, veja publish_stage._shielded),
+        # e o banco precisa fechar. Outro Ctrl+C (ou SIGTERM) é ignorado até ela acabar, por isso o aviso no terminal.
+        with _signals(signal.SIG_IGN):
             if pipeline is not None:
+                from canaldark.publish.stage import UPLOAD_GRACE
+
+                print(f"Parando a plataforma: se um vídeo estiver sendo enviado, espero até "
+                      f"{max(1, round(UPLOAD_GRACE / 60))} min para o envio terminar.", flush=True)
                 await pipeline.stop()
             await ctx.db.close()
         if lock is not None:
