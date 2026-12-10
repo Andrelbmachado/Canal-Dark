@@ -658,6 +658,14 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         return [{"nome": name, "rotulo": preset.rotulo, "tipo": preset.tipo, "disponivel": reasons.get(name) is None,
                  "motivo": reasons.get(name)} for name, preset in ctx.styles.items()]
 
+    def account_state(pair: tuple[str, str], stored: str) -> str:
+        """What the Contas board says: expired first, then what the keyring holds."""
+        if pair in ctx.paused_accounts:
+            return "expirada"
+        if stored == "conectada":
+            return "conectada"
+        return "ensaio" if ctx.dry_run else "falta"  # in a dry run a missing token still "publishes" to dados/ensaio
+
     @app.get("/api/accounts")
     async def accounts():
         pairs: list[tuple[str, str]] = []  # every (network, account) of the channels, first seen first
@@ -668,15 +676,23 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         keyring = await asyncio.to_thread(lambda: {pair: account_status(*pair) for pair in pairs})
         out: dict[str, list[dict]] = {p: [] for p in PLATFORMS}
         for platform, account in pairs:
-            if (platform, account) in ctx.paused_accounts:
-                status = "expirada"
-            elif keyring[(platform, account)] == "conectada":
-                status = "conectada"
-            else:  # in a dry run an account without a token still "publishes" to dados/ensaio
-                status = "ensaio" if ctx.dry_run else "falta"
-            out[platform].append({"conta": account, "status": status,
+            pair = (platform, account)
+            out[platform].append({"conta": account, "status": account_state(pair, keyring[pair]),
                                   "comando": reconnect_command(platform, account)})
         return out
+
+    @app.post("/api/accounts/{platform}/{account}/retry")
+    async def retry_account(platform: str, account: str):
+        """The account's "Tentar de novo", after `canaldark auth`: it leaves the expired list and its rest after a
+        network limit, and the next publication tries it. No pause is lifted."""
+        pair = (platform, account)
+        if not any(cfg.contas.get(platform) == account for cfg in ctx.cfgs.values()):
+            raise HTTPException(404, "conta não encontrada")
+        ctx.paused_accounts.discard(pair)
+        ctx.cooldown.pop(pair, None)
+        name = publish_stage.NAMES.get(platform, platform)
+        await ctx.bus.log("sistema", f"{name} ({account}): a conta volta a ser tentada")
+        return {"ok": True, "status": account_state(pair, await asyncio.to_thread(account_status, platform, account))}
 
     # ---- pause, resume ------------------------------------------------------------------------
 
@@ -697,13 +713,8 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
     async def resume(body: PauseBody):
         if body.channel is not None:
             must_channel(body.channel)
-        problem = pipeline.resume(body.channel, body.stage)
-        msg = f"retomado: {describe_pause(body.channel, body.stage)}"
-        if body.channel is None and body.stage is None and ctx.paused_accounts:
-            names = ", ".join(f"{p}:{a}" for p, a in sorted(ctx.paused_accounts))
-            ctx.paused_accounts.clear()  # "Retomar tudo" also tries the accounts whose token had expired
-            msg += f"; as contas {names} voltam a ser tentadas"
-        await ctx.bus.log("sistema", msg)
+        problem = pipeline.resume(body.channel, body.stage)  # pauses only: an expired account has its own retry
+        await ctx.bus.log("sistema", f"retomado: {describe_pause(body.channel, body.stage)}")
         if problem:
             await ctx.bus.log("sistema", problem, "aviso")
         return {"ok": True}

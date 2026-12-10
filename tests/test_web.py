@@ -469,6 +469,34 @@ async def test_accounts_status(ctx, client, vault, cfg_factory):
     assert status[("instagram", "teste")] == "expirada"
 
 
+async def test_retry_an_expired_account_keeps_the_other_pauses(ctx, pipe, client, vault):
+    """R5.1: depois do `canaldark auth`, o "Tentar de novo" da conta a solta sozinha. As pausas que o André pôs de
+    propósito (um canal, uma aba) continuam; antes, só o "Retomar tudo" soltava a conta, e levava tudo junto."""
+    ctx.dry_run = False
+    ctx.paused_accounts.update({("instagram", "teste"), ("tiktok", "teste")})
+    ctx.cooldown[("instagram", "teste")] = datetime(2030, 1, 1, tzinfo=SP)
+    pipe.pause("teste", "publicacao")
+    pipe.pause(None, "captacao")
+    save_secret("instagram", "teste", {"token": "novo"})
+
+    r = client.post("/api/accounts/instagram/teste/retry")
+    assert r.status_code == 200 and r.json() == {"ok": True, "status": "conectada"}
+    assert ctx.paused_accounts == {("tiktok", "teste")} and ctx.cooldown == {}
+    assert pipe.paused == {("teste", "publicacao"): None, (None, "captacao"): None}
+    accounts = client.get("/api/accounts").json()
+    assert [a["status"] for a in accounts["instagram"]] == ["conectada"]
+    assert [a["status"] for a in accounts["tiktok"]] == ["expirada"]
+    logs = [e["data"] for e in await ctx.bus.recent_logs(20)]
+    assert ("sistema", "Instagram (teste): a conta volta a ser tentada") in [(d["stage"], d["msg"]) for d in logs]
+
+    # sem token no chaveiro, ela sai da lista de expiradas e mostra o que falta
+    assert client.post("/api/accounts/tiktok/teste/retry").json() == {"ok": True, "status": "falta"}
+    assert ctx.paused_accounts == set()
+    r = client.post("/api/accounts/tiktok/outra/retry")
+    assert r.status_code == 404 and r.json() == {"detail": "conta não encontrada"}
+    assert client.post("/api/accounts/orkut/teste/retry").status_code == 404
+
+
 # ---- captação: fontes, buscar agora -------------------------------------------------
 
 
@@ -620,7 +648,8 @@ async def test_pause_resume_and_expired_accounts(ctx, pipe, client):
     assert client.post("/api/resume", json={"channel": "teste", "stage": "edicao"}).status_code == 200
     assert pipe.paused == {(None, "captacao"): None} and ctx.paused_accounts == {("tiktok", "teste")}
     assert client.post("/api/resume", json={}).status_code == 200
-    assert pipe.paused == {} and ctx.paused_accounts == set()
+    # "Retomar tudo" tira só as pausas: a conta expirada tem o seu "Tentar de novo" (R5.1)
+    assert pipe.paused == {} and ctx.paused_accounts == {("tiktok", "teste")}
 
 
 async def test_a_pause_that_could_not_be_saved_is_warned_in_the_log(ctx, pipe, client, monkeypatch):

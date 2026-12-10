@@ -20,8 +20,8 @@ const SOURCE_KIND = {  // completa o rótulo da fonte ("busca: gta 6", "Pexels: 
   instagram_perfil: "perfil do Instagram", pexels: "", pixabay: "",
 };
 const URL_SOURCES = ["youtube_canal", "tiktok_perfil", "instagram_perfil"];
-const ACCOUNT = { conectada: "conectada", falta: "falta conectar", expirada: "expirada: conecte de novo",
-                  ensaio: "só ensaio (falta conectar)" };
+const ACCOUNT = { conectada: "conectada", falta: "falta conectar",
+                  expirada: "expirada: rode o comando e clique em Tentar de novo", ensaio: "só ensaio (falta conectar)" };
 const WORKING = ["baixando", "enviando", "descendo", "editando", "publicando", "arquivando"];
 const LOCKED = [...WORKING, "publicado", "arquivado", "descartado"];  // estilo e texto não mudam mais
 const SENT = ["publicando", "publicado", "arquivando", "arquivado", "descartado"];  // destinos não mudam mais
@@ -883,7 +883,9 @@ function renderAccounts() {
         h("td", { "data-rotulo": "Para conectar", class: a.status === "conectada" ? "cmd vazia" : "cmd" },
           a.status === "conectada" ? h("span", { class: "suave", text: "—" })
             : h("div", { class: "comando" }, h("code", { text: a.comando }),
-                h("button", { type: "button", class: "mini", onclick: () => copy(a.comando, "Comando copiado") }, "Copiar")))));
+                h("button", { type: "button", class: "mini", onclick: () => copy(a.comando, "Comando copiado") }, "Copiar"),
+                a.status === "expirada" ? h("button", { type: "button", class: "mini primario",
+                  onclick: (ev) => retryAccount(p, a.conta, ev.currentTarget) }, "Tentar de novo") : null))));
     }
   }
   put($("#contas"), rows.length
@@ -894,6 +896,21 @@ function renderAccounts() {
   $("#contas-nota").textContent = app.state.ensaio
     ? "Modo ensaio: nada é publicado de verdade; os vídeos vão para dados/ensaio. Rode os comandos no Terminal, na pasta do Canal Dark, para conectar cada conta."
     : "Rode os comandos no Terminal, na pasta do Canal Dark. Troque … pelos dados da conta (veja docs/contas.md).";
+}
+
+async function retryAccount(platform, account, button) {  // depois do `canaldark auth`: solta só esta conta
+  button.disabled = true;
+  try {
+    const r = await post(`/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(account)}/retry`);
+    if (r.status === "falta") toast(`${NET[platform]} (${account}): ainda falta conectar; rode o comando`, "erro");
+    else toast(`${NET[platform]} (${account}): a conta volta a ser tentada`);
+    refreshListsSoon();
+    await loadAccounts();
+  } catch (e) {
+    toast(e.message, "erro");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ---- log ------------------------------------------------------------------------------
