@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Canal Dark</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topo">
+    <div class="marca">
+      <h1>Canal Dark</h1>
+      <span id="ensaio" class="selo-ensaio" hidden
+            title="Modo ensaio: nada é publicado de verdade; os vídeos vão para dados/ensaio">ensaio</span>
+      <span id="conexao" class="conexao off" role="status">conectando…</span>
+    </div>
+    <nav class="abas" role="tablist" aria-label="Etapas">
+      <button type="button" role="tab" id="aba-captacao" data-aba="captacao" aria-controls="painel-captacao"
+              aria-selected="true">Captação</button>
+      <button type="button" role="tab" id="aba-edicao" data-aba="edicao" aria-controls="painel-edicao"
+              aria-selected="false" tabindex="-1">Edição</button>
+      <button type="button" role="tab" id="aba-publicacao" data-aba="publicacao" aria-controls="painel-publicacao"
+              aria-selected="false" tabindex="-1">Publicação</button>
+    </nav>
+    <div class="controles">
+      <select id="canal" aria-label="Canal"><option value="">Todos os canais</option></select>
+      <button type="button" id="buscar" title="Procura vídeos novos agora nas fontes do canal escolhido">Buscar agora</button>
+      <button type="button" id="pausar-tudo">Pausar tudo</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="painel-captacao" class="painel" role="tabpanel" aria-labelledby="aba-captacao">
+      <div class="captacao">
+        <aside class="lateral">
+          <section class="bloco">
+            <h2>Fontes do canal</h2>
+            <div id="fontes" class="fontes"></div>
+            <form id="nova-fonte" class="nova-fonte" autocomplete="off">
+              <h3>Nova fonte</h3>
+              <label class="campo" id="nova-canal" hidden>Canal <select name="channel"></select></label>
+              <label class="campo">Tipo
+                <select name="tipo">
+                  <option value="youtube_canal">Canal do YouTube</option>
+                  <option value="youtube_busca">Busca no YouTube</option>
+                  <option value="tiktok_perfil">Perfil do TikTok</option>
+                  <option value="instagram_perfil">Perfil do Instagram (experimental)</option>
+                  <option value="pexels">Pexels</option>
+                  <option value="pixabay">Pixabay</option>
+                </select>
+              </label>
+              <label class="campo"><span id="valor-rotulo">Link</span>
+                <input name="valor" required placeholder="https://www.youtube.com/@canal">
+              </label>
+              <div class="linha">
+                <label class="campo curto">Tom
+                  <select name="tom"><option value="serio">sério</option><option value="meme">meme</option></select>
+                </label>
+                <div class="checks">
+                  <label class="check"><input type="checkbox" name="autorizado"> tenho permissão do autor</label>
+                  <label class="check" id="so-cc" hidden><input type="checkbox" name="so_creative_commons"> só Creative Commons</label>
+                </div>
+              </div>
+              <button type="submit" class="primario">Adicionar fonte</button>
+            </form>
+          </section>
+          <section class="bloco">
+            <h2>Em alta agora no Brasil</h2>
+            <ul id="tendencias" class="tendencias"></ul>
+          </section>
+          <section class="bloco">
+            <h2>Drive e estoque</h2>
+            <div id="drive" class="drive"></div>
+            <div id="estoque" class="estoque"></div>
+          </section>
+        </aside>
+        <div class="conteudo">
+          <div class="barra-aba">
+            <h2>Vídeos captados</h2>
+            <span class="pausa-info" data-info="captacao" hidden>captação pausada</span>
+            <button type="button" class="pausa-etapa" data-stage="captacao">Pausar captação</button>
+          </div>
+          <div class="grade" data-lista="captacao"></div>
+          <p class="vazio" data-vazio="captacao" hidden>Nenhum vídeo captado ainda. Use “Buscar agora” ou espere a próxima busca.</p>
+          <button type="button" class="mais" data-mais="captacao" hidden>Mostrar mais</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="painel-edicao" class="painel" role="tabpanel" aria-labelledby="aba-edicao" hidden>
+      <div class="barra-aba">
+        <div id="pacotes" class="pacotes"></div>
+        <span class="pausa-info" data-info="edicao" hidden>edição pausada</span>
+        <button type="button" class="pausa-etapa" data-stage="edicao">Pausar edição</button>
+      </div>
+      <div class="grade" data-lista="edicao"></div>
+      <p class="vazio" data-vazio="edicao" hidden>Nenhum vídeo em edição. O próximo pacote desce do Drive quando o atual terminar.</p>
+      <button type="button" class="mais" data-mais="edicao" hidden>Mostrar mais</button>
+    </section>
+
+    <section id="painel-publicacao" class="painel" role="tabpanel" aria-labelledby="aba-publicacao" hidden>
+      <div class="barra-aba">
+        <h2>Fila de publicação</h2>
+        <span class="pausa-info" data-info="publicacao" hidden>publicação pausada</span>
+        <button type="button" class="pausa-etapa" data-stage="publicacao">Pausar publicação</button>
+      </div>
+      <div class="grade" data-lista="publicacao"></div>
+      <p class="vazio" data-vazio="publicacao" hidden>Nenhum vídeo na fila de publicação.</p>
+      <button type="button" class="mais" data-mais="publicacao" hidden>Mostrar mais</button>
+      <section class="bloco contas">
+        <h2>Contas</h2>
+        <p id="contas-nota" class="nota-contas"></p>
+        <div id="contas"></div>
+      </section>
+    </section>
+  </main>
+
+  <section class="log" aria-label="Log">
+    <button type="button" id="log-alternar" class="log-alternar" aria-expanded="false" aria-controls="log-lista">
+      <span class="log-titulo">Log</span><span id="log-ultimo" class="log-ultimo"></span>
+    </button>
+    <ol id="log-lista" class="log-lista" hidden></ol>
+  </section>
+
+  <dialog id="detalhe" aria-labelledby="detalhe-titulo">
+    <form method="dialog"><button class="fechar" aria-label="Fechar">✕</button></form>
+    <div id="detalhe-corpo"></div>
+  </dialog>
+
+  <div id="avisos" class="avisos" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
