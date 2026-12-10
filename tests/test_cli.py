@@ -394,6 +394,55 @@ def test_auth_youtube_needs_the_client_secret_file(tmp_path, monkeypatch, capsys
     assert calls == [("a", secret)]
 
 
+def _google_flow_fails(monkeypatch, error):
+    """A tela de consentimento do Google volta com `error` (sem abrir navegador nem sair para a rede)."""
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    class Flow:
+        def run_local_server(self, **kwargs):
+            raise error
+
+    monkeypatch.setattr(InstalledAppFlow, "from_client_secrets_file",
+                        classmethod(lambda cls, path, scopes, **kwargs: Flow()))
+
+
+@pytest.mark.parametrize("error,expected", [
+    ("cancelada", "a autorização foi cancelada na tela do Google: rode o comando de novo e clique em Continuar"),
+    ("estado", "o Google recusou a autorização: CSRF Warning! State not equal in request and response."),
+    ("token", "o Google recusou a autorização: invalid_grant: Bad Request"),
+    ("permissao", "o Google não deu a permissão de enviar vídeos ao YouTube: rode o comando de novo e deixe a "
+                  "permissão do YouTube marcada na tela do Google"),
+], ids=["cancelada", "estado", "token", "permissao"])
+def test_auth_youtube_refused_on_google_prints_portuguese(tmp_path, monkeypatch, capsys, vault, error, expected):
+    from google.auth.exceptions import RefreshError
+    from oauthlib.oauth2.rfc6749.errors import AccessDeniedError, MismatchingStateError
+
+    errors = {"cancelada": AccessDeniedError(description="The user denied the request"),
+              "estado": MismatchingStateError(), "token": RefreshError("invalid_grant: Bad Request"),
+              "permissao": Warning('Scope has changed from "youtube.upload" to "".')}
+    _google_flow_fails(monkeypatch, errors[error])
+    secret = tmp_path / "client_secret.json"
+    secret.write_text("{}", encoding="utf-8")
+    assert cli.main(["auth", "youtube", "teste", "--segredo", str(secret)]) == 1
+    out = capsys.readouterr()
+    assert out.err == f"erro: não consegui conectar o YouTube (teste): {expected}\n"
+    assert vault == {}  # nada foi guardado
+
+
+def test_auth_failure_from_oauth_libraries_never_escapes(tmp_path, monkeypatch, capsys):
+    # o mesmo erro, vindo de fora do authorize: o terminal mostra uma linha em português, não um traceback em inglês
+    from oauthlib.oauth2.rfc6749.errors import AccessDeniedError
+
+    def denied(account, secret):
+        raise AccessDeniedError(description="The user denied the request")
+
+    monkeypatch.setattr(youtube, "authorize", denied)
+    secret = tmp_path / "client_secret.json"
+    secret.write_text("{}", encoding="utf-8")
+    assert cli.main(["auth", "youtube", "teste", "--segredo", str(secret)]) == 1
+    assert capsys.readouterr().err.startswith("erro: não consegui conectar o YouTube (teste): ")
+
+
 # ---- servico ------------------------------------------------------------------------------
 
 

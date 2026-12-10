@@ -216,14 +216,17 @@ AUTH = {"youtube": _auth_youtube, "instagram": _auth_instagram, "facebook": _aut
 
 def _cmd_auth(args) -> int:
     import httpx
+    from google.auth.exceptions import GoogleAuthError
     from keyring.errors import KeyringError
+    from oauthlib.oauth2.rfc6749.errors import OAuth2Error
 
     from canaldark.publish.base import AuthExpired
 
     name = NAMES[args.plataforma]
     try:
         print(AUTH[args.plataforma](args))
-    except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError) as e:
+    except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError, GoogleAuthError,
+            OAuth2Error) as e:  # os dois últimos: do login do Google, quando escapam do youtube.authorize
         what = f"guardar a chave do {name}" if args.plataforma in KEY_SERVICES else f"conectar o {name} ({args.conta})"
         return _error(f"não consegui {what}: {e}")
     return 0
