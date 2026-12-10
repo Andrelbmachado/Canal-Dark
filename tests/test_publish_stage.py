@@ -811,6 +811,43 @@ async def test_archive_keeps_original_when_configured(ctx):
                                f"teste/4-originais-usados/{r.id}.info.json": b"{}"}
 
 
+async def test_archive_resumes_when_the_kept_original_moved_before_a_crash(ctx):
+    # R3.3: caiu logo depois de o original ir para 4-originais-usados, antes de o banco saber; o banco ainda diz
+    # 2-em-edicao. A volta não pode ficar presa em erro tentando mover um arquivo que já saiu de lá
+    ctx.plat = PlatformConfig(drive=DriveConfig(manter_originais=True))
+    r = await seed_published(ctx)
+    kept = f"teste/4-originais-usados/{r.id}.mp4"
+    ctx.drive.files[kept] = ctx.drive.files.pop(f"teste/2-em-edicao/{r.id}.mp4")
+    remoto = f"teste/3-publicados/2026-10-16/{r.id}.mp4"
+    ctx.drive.files[remoto] = b"final"
+    Path(r.caminho_final).unlink()
+    await update_fields(ctx.db, r.id, remoto_final=remoto)
+    assert await recover(ctx.db) == 1
+    r = await claim(ctx.db, State.publicado, State.arquivando, video_id=r.id)
+
+    assert await archive_video(ctx, r) == State.arquivado
+    assert (await get_video(ctx.db, r.id)).remoto_bruto == kept
+    assert ctx.drive.files == {remoto: b"final", kept: b"orig", f"teste/4-originais-usados/{r.id}.info.json": b"{}"}
+
+
+async def test_kept_original_is_recorded_before_it_moves(ctx, monkeypatch):
+    # como o remoto_final: o caminho novo vai para o banco antes do mover, e uma queda logo depois não perde o arquivo
+    ctx.plat = PlatformConfig(drive=DriveConfig(manter_originais=True))
+    r = await seed_published(ctx)
+    move = ctx.drive.mover
+
+    async def dies_right_after(remoto, folder):
+        dest = await move(remoto, folder)
+        if remoto.endswith(".mp4"):
+            raise asyncio.CancelledError  # o SIGTERM chegou logo depois de o rclone mover o original
+        return dest
+
+    monkeypatch.setattr(ctx.drive, "mover", dies_right_after)
+    with pytest.raises(asyncio.CancelledError):
+        await archive_video(ctx, r)
+    assert (await get_video(ctx.db, r.id)).remoto_bruto == f"teste/4-originais-usados/{r.id}.mp4"
+
+
 async def test_archive_resumes_after_crash(ctx):
     # caiu depois que o final subiu: o local já sumiu e o remoto_final está gravado
     r = await seed_published(ctx)

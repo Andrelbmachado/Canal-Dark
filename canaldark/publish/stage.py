@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from canaldark.context import Ctx
 from canaldark.db import claim, get_video, now_iso, transition, update_fields
-from canaldark.drive import CAPTADOS, PUBLICADOS, USADOS, DriveError, pasta
+from canaldark.drive import CAPTADOS, EM_EDICAO, PUBLICADOS, USADOS, DriveError, pasta
 from canaldark.edit import render
 from canaldark.models import ChannelConfig, Destination, State, VideoRow
 from canaldark.publish.base import AuthExpired, PublishResult, RetryLater, account_status, reconnect_command
@@ -595,9 +595,18 @@ async def _drop_original(ctx: Ctx, row: VideoRow) -> None:
     info = pasta(row.canal, CAPTADOS, f"{row.id}.info.json")
     if ctx.plat.drive.manter_originais:
         usados = pasta(row.canal, USADOS)
-        if row.remoto_bruto and not row.remoto_bruto.startswith(usados + "/"):
-            moved = await ctx.drive.mover(row.remoto_bruto, usados)
-            await update_fields(ctx.db, row.id, remoto_bruto=moved)
+        if row.remoto_bruto:
+            name = row.remoto_bruto.rsplit("/", 1)[-1]
+            kept = pasta(row.canal, USADOS, name)
+            if row.remoto_bruto == kept:  # recorded by an attempt that fell: the pack had left it in 2-em-edicao
+                source = pasta(row.canal, EM_EDICAO, name)
+            else:  # recorded before the move, like remoto_final: no crash leaves the database naming a gone file
+                source = row.remoto_bruto
+                await update_fields(ctx.db, row.id, remoto_bruto=kept)
+            try:
+                await ctx.drive.mover(source, usados)
+            except DriveError:
+                pass  # it moved before a crash; at worst a copy stays orphaned in 2-em-edicao, and nothing is lost
         try:
             await ctx.drive.mover(info, usados)
         except DriveError:
