@@ -17,6 +17,7 @@ from canaldark.drive import DriveError
 from canaldark.edit import render
 from canaldark.edit.render import MediaInfo
 from canaldark.models import PLATFORMS, Destination, DriveConfig, PlatformConfig, State, VideoRow
+from canaldark.pack import start_next_pack
 from canaldark.publish import stage
 from canaldark.publish.base import (AuthExpired, PublishResult, RetryLater, account_status, reconnect_command,
                                    save_secret)
@@ -394,13 +395,43 @@ async def test_retry_later_cooldown_and_auth_expired_pause(ctx):
     assert await claim_due(ctx, now()) is None  # YouTube esperando e Instagram pausado
 
     ctx.cooldown[("youtube", "teste")] = datetime.now(timezone.utc) - timedelta(seconds=1)  # a espera acabou
-    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado  # o Instagram segue pausado
+    # o vídeo já saiu e só a conta vencida falta: ela pausa só a si mesma, e o vídeo termina sem ela
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert (len(ups["youtube"].calls), len(ups["instagram"].calls)) == (2, 1)
+    expired = f"conta expirada; reconecte com `{reconnect_command('instagram', 'teste')}`"
+    assert {k: v[1:3] for k, v in (await pubs(ctx, vid)).items()} == {
+        "youtube": ("publicado", None), "instagram": ("pulado", expired), "facebook": ("publicado", None),
+        "tiktok": ("publicado", None)}
 
-    ctx.paused_accounts.clear()  # o André reconectou e retomou
+    ctx.paused_accounts.clear()  # o André reconectou e retomou: o próximo vídeo vai também para o Instagram
+    nxt = await seed(ctx, 1)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
     assert len(ups["instagram"].calls) == 2
-    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {p: "publicado" for p in PLATFORMS}
+    assert {k: v[1] for k, v in (await pubs(ctx, nxt)).items()} == {p: "publicado" for p in PLATFORMS}
+
+
+async def test_video_left_only_with_an_expired_account_finishes_without_a_slot(ctx):
+    uploaders(ctx)
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    done = await seed(ctx, 0, nota=3, destinos=both)
+    await stage._record(ctx.db, done, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=at(15, 9).isoformat())
+    fresh = await seed(ctx, 1, nota=5)
+    ctx.paused_accounts.add(("tiktok", "teste"))
+
+    r = await claim_due(ctx, at(16, 8))  # antes do horário das 09:00: não há o que postar, só terminar
+    assert r.id == done
+    assert await publish_video(ctx, r) == State.publicado
+    assert await claim_due(ctx, at(16, 8)) is None  # o outro espera o horário, que continua livre
+    assert (await claim_due(ctx, at(16, 9, 5))).id == fresh
+
+
+async def test_expired_account_waits_while_the_video_has_not_gone_out(ctx):
+    ups = uploaders(ctx, youtube=[AuthExpired("token vencido")])
+    vid = await seed(ctx, destinos=json.dumps([{"plataforma": "youtube", "conta": "teste"}]))
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado  # pular aqui o tiraria de tudo
+    assert await pubs(ctx, vid) == {} and len(ups["youtube"].calls) == 1
+    assert await claim_due(ctx, now()) is None
 
 
 async def test_other_failure_goes_to_erro_and_retry_skips_done(ctx):
@@ -543,6 +574,32 @@ async def test_workers_publish_then_archive(ctx, monkeypatch):
 
     await _run(ctx, stage.publish_worker, stage.archive_worker, until=archived)
     assert await archived()
+
+
+async def test_expired_account_pauses_only_itself_and_the_next_pack_starts(ctx, monkeypatch):
+    # o vídeo já saiu no YouTube e o token do TikTok venceu: só a conta para, e o canal ganha o pacote seguinte
+    monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
+    monkeypatch.setattr(stage, "ARCHIVE_IDLE_SLEEP", 0.01)
+    ups = uploaders(ctx)
+    both = json.dumps([{"plataforma": "youtube", "conta": "teste"}, {"plataforma": "tiktok", "conta": "teste"}])
+    vid = await seed(ctx, destinos=both, pacote=1)
+    await stage._record(ctx.db, vid, Destination(plataforma="youtube", conta="teste"), status="publicado",
+                        id_externo="yt1", url="https://youtu.be/yt1", publicado_em=now_iso())
+    ctx.paused_accounts.add(("tiktok", "teste"))
+    waiting = [await insert_video(ctx.db, "teste", f"https://youtu.be/n{i}", "t", estado=State.no_drive)
+               for i in range(2)]
+    assert await start_next_pack(ctx, "teste") == []  # o pacote 1 ainda está aberto
+
+    async def archived():
+        return (await get_video(ctx.db, vid)).estado == State.arquivado
+
+    await _run(ctx, stage.publish_worker, stage.archive_worker, until=archived, timeout=2.0)
+    expired = f"conta expirada; reconecte com `{reconnect_command('tiktok', 'teste')}`"
+    assert {k: v[1:3] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": ("publicado", None),
+                                                                      "tiktok": ("pulado", expired)}
+    assert await archived() and not any(u.calls for u in ups.values())
+    assert f"TikTok (teste): pulado, {expired}" in await log_messages(ctx)
+    assert sorted(await start_next_pack(ctx, "teste")) == waiting
 
 
 async def test_worker_warns_once_when_no_account_is_connected(ctx, vault, monkeypatch):

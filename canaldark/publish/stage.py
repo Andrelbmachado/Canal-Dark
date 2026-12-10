@@ -222,18 +222,47 @@ async def _channel_stats(db, channel: str, now: datetime) -> tuple[int, datetime
     return count, datetime.fromisoformat(last) if last else None
 
 
+def _expired(ctx: Ctx, dest: Destination) -> bool:
+    """The account's token expired: it waits for `canaldark auth` and "Retomar tudo", however long that takes."""
+    return (dest.plataforma, dest.conta) in ctx.paused_accounts
+
+
+async def _left(ctx: Ctx, row: VideoRow, cfg: ChannelConfig) -> tuple[list[Destination], bool]:
+    """(the destinations still pending, whether the video already went out somewhere); ValueError on bad destinos."""
+    dests = destinations(row, cfg)
+    done = await _resolved(ctx.db, row.id)
+    return [d for d in dests if d.plataforma not in done], any(s in POSTED for s in done.values())
+
+
+def _only_skips_left(ctx: Ctx, pending: list[Destination], posted: bool,
+                     is_connected: Callable[[Destination], bool]) -> bool:
+    """The video went out and every destination left is an expired or disconnected account: publish_video skips them
+    and the video finishes, because an expired token pauses only its account, never the channel's next pack."""
+    return posted and all(not is_connected(d) or _expired(ctx, d) for d in pending)
+
+
+async def _finish_only(ctx: Ctx, row: VideoRow, cfg: ChannelConfig,
+                       is_connected: Callable[[Destination], bool]) -> bool:
+    """Publishing the video now would post nothing, only settle it: it needs no slot of the channel."""
+    try:
+        pending, posted = await _left(ctx, row, cfg)
+    except ValueError:
+        return False
+    return _only_skips_left(ctx, pending, posted, is_connected)
+
+
 async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
                    is_connected: Callable[[Destination], bool]) -> str | None:
-    """None when the video has a connected, pending destination it can go to now; otherwise the reason."""
+    """None when publish_video can do something for the video now: post it to a connected, pending destination, or
+    settle what is left once it went out; otherwise the reason."""
     try:
-        dests = destinations(row, cfg)
+        pending, posted = await _left(ctx, row, cfg)
     except ValueError:
         return None  # publish_video sends it to erro with the reason, where the panel shows it
-    done = await _resolved(ctx.db, row.id)
-    pending = [d for d in dests if d.plataforma not in done]
+    if _only_skips_left(ctx, pending, posted, is_connected):
+        return None  # also when everything resolved but the move to publicado was lost in a crash
     if not pending:
-        # everything resolved but the move to publicado was lost in a crash: let publish_video finish it
-        return None if any(s in POSTED for s in done.values()) else "o vídeo não tem nenhuma rede escolhida"
+        return "o vídeo não tem nenhuma rede escolhida"
     live = [d for d in pending if is_connected(d)]
     if not live:
         return "nenhuma conta conectada para os destinos deste vídeo"
@@ -247,7 +276,10 @@ async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
 
 
 async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
-    """The best edited video of a channel whose slot is due and that can go to at least one account now."""
+    """The best edited video of a channel whose slot is due and that can go to at least one account now.
+
+    A video that went out and has only expired or disconnected accounts left comes first and needs no slot: it posts
+    nothing, it is only settled, and it would otherwise hold the channel's pack in editado."""
     is_connected = _connections(ctx)
     for channel in ctx.channels_for("publicacao"):
         cfg = ctx.cfgs.get(channel)
@@ -258,9 +290,12 @@ async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
             rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
         chosen = None
         for row in rows:
-            if await _blocker(ctx, row, cfg, now, is_connected) is None:
+            if await _finish_only(ctx, row, cfg, is_connected):
+                claimed = await claim(ctx.db, State.editado, State.publicando, video_id=row.id)
+                if claimed is not None:
+                    return claimed
+            elif chosen is None and await _blocker(ctx, row, cfg, now, is_connected) is None:
                 chosen = row
-                break
         if chosen is None:
             continue
         count, last = await _channel_stats(ctx.db, channel, now)
@@ -478,6 +513,7 @@ async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
     posted = any(s in POSTED for s in done.values())
     out = [_label(d) for d in dests if done.get(d.plataforma) in POSTED]  # where the video went, for the summary
     waits: list[str] = []  # why each destination left for later waits
+    expired: list[Destination] = []  # accounts with an expired token: skipped at the end if the video went out
     skipped: list[str] = []  # why each destination of this pass was skipped
     seconds: list[float | None] = []  # the final's length, read once per pass and only for the Facebook
     for n, dest in enumerate(pending):
@@ -502,6 +538,9 @@ async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
                                   "aviso", row.id)
                 skipped.append(f"{name}: {REEL_LENGTH}")
                 continue
+        if _expired(ctx, dest):
+            expired.append(dest)
+            continue
         current = datetime.now(timezone.utc)
         if _blocked(ctx, dest, current):
             waits.append(_held(ctx, dest))
@@ -522,7 +561,10 @@ async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
                                        on_progress), name, row.id)
         except (AuthExpired, RetryLater) as e:  # refused before the network took the video
             await _hold(ctx, dest, name, e, row.id)
-            waits.append(f"{name}: {e}")
+            if isinstance(e, AuthExpired):
+                expired.append(dest)
+            else:
+                waits.append(f"{name}: {e}")
             continue
         except Exception as e:
             msg = f"falha ao publicar no {name}: {e}"
@@ -531,6 +573,13 @@ async def _publish(ctx: Ctx, row: VideoRow) -> tuple[State, str]:
         posted = True
         out.append(name)
 
+    if expired and posted and not waits:  # an expired token pauses only its account: the video finishes without it
+        for dest in expired:
+            motivo = f"conta expirada; reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
+            await _record(ctx.db, row.id, dest, status="pulado", motivo=motivo)
+            await ctx.bus.log("publicacao", f"{_label(dest)}: pulado, {motivo}", "aviso", row.id)
+    else:  # they wait: skipping now would leave a video that went out nowhere, or another network still waits
+        waits += [_held(ctx, d) for d in expired]
     if not waits and not posted:  # every destination skipped: publicado would archive a video that went nowhere
         msg = (f"o vídeo não saiu em nenhuma rede ({'; '.join(skipped)}); troque os destinos na aba Publicação e "
                "clique em Tentar de novo")
