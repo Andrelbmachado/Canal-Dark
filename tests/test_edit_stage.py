@@ -136,9 +136,28 @@ async def test_auto_style_never_repeats_three_times(ctx, clip, fast_render):
 
 
 async def test_meme_tone_uses_meme_table_and_skips_missing_clips(ctx, clip, fast_render):
-    row = await _editing(ctx, clip, tom="meme")
-    assert await edit_video(ctx, row, rng=random.Random(0)) == State.editado
-    assert (await get_video(ctx.db, row.id)).estilo == "comentario"  # os dois memes estão sem clipe
+    picks = set()
+    for seed in range(8):
+        row = await _editing(ctx, clip, tom="meme")
+        assert await edit_video(ctx, row, rng=random.Random(seed)) == State.editado
+        picks.add((await get_video(ctx.db, row.id)).estilo)
+    # os dois memes estão sem clipe: nunca saem, e o peso deles vai para o faixa_cima
+    assert picks == {"comentario", "faixa_cima"}
+
+
+async def test_meme_tone_without_clips_never_repeats_comentario_three_times(ctx, clip, cfg_factory, fast_render):
+    from canaldark.config import load_channels
+
+    real = load_channels(Path(__file__).resolve().parent.parent / "canais")["jogos"]
+    ctx.cfgs["teste"] = cfg_factory(estilos=real.estilos)  # a tabela meme de verdade, e memes/ sem os clipes
+    for n, ts in enumerate(("2026-10-17T10:00:00+00:00", "2026-10-17T11:00:00+00:00")):
+        await insert_video(ctx.db, "teste", f"https://youtu.be/coment{n}", "T", estado=State.editado,
+                           estilo="comentario", tom="meme", atualizado_em=ts)
+    for seed in range(8):
+        row = await _editing(ctx, clip, tom="meme")
+        assert await edit_video(ctx, row, rng=random.Random(seed)) == State.editado
+        assert (await get_video(ctx.db, row.id)).estilo == "faixa_cima"  # depois de dois comentario, o terceiro muda
+        await update_fields(ctx.db, row.id, estilo="comentario", atualizado_em="2026-10-17T09:00:00+00:00")
 
 
 async def test_fallback_headline_rotates_by_id(ctx, clip, fast_render):

@@ -71,12 +71,36 @@ def _near(pixel, color, tol=40):
 def test_choose_style_weights_and_no_triple_repeat():
     rng = random.Random(1)
     assert {choose_style({"a": .9, "b": .1}, ["a", "a"], {"a", "b"}, rng) for _ in range(50)} == {"b"}
-    assert {choose_style({"a": .9, "b": .1}, [], {"b"}, rng) for _ in range(30)} == {"b"}  # indisponível nunca sai
+    # indisponível nunca sai: o peso dele vai para o estilo de reserva, o estilo em que o vídeo sairia
+    assert {choose_style({"a": .9, "b": .1}, [], {"b"}, rng) for _ in range(60)} == {"b", FALLBACK_STYLE}
     assert {choose_style({"a": 0.0, "b": 1.0}, [], {"a", "b"}, rng) for _ in range(30)} == {"b"}  # peso zero
-    assert choose_style({"a": 1.0}, ["a", "a"], {"a"}, rng) == "a"  # único candidato pode repetir
+    # um único candidato não sai 3 vezes seguidas: o estilo de reserva entra no lugar
+    assert choose_style({"a": 1.0}, ["a", "a"], {"a"}, rng) == FALLBACK_STYLE
     assert choose_style({"a": .5, "b": .5}, [], set(), rng) == FALLBACK_STYLE == "faixa_cima"
     picks = [choose_style({"a": .9, "b": .1}, ["a", "b"], {"a", "b"}, rng) for _ in range(300)]
     assert 230 < picks.count("a") < 295  # segue os pesos
+
+
+MEME_TABLE = {"comentario": .4, "meme_shrek": .3, "meme_dicaprio": .3}  # a tabela meme de jogos, política e tecnologia
+NO_CLIPS = {"faixa_cima", "faixa_dupla", "comentario", "borrado", "karaoke"}  # a instalação padrão, sem os clipes
+
+
+def test_missing_meme_clips_give_their_weight_to_the_fallback():
+    # sem os clipes, o peso dos dois memes (0,3 + 0,3) vai para o faixa_cima, como a especificação manda, e o sorteio
+    # continua com dois candidatos: o comentario nunca sai 3 vezes seguidas
+    rng = random.Random(7)
+    assert {choose_style(MEME_TABLE, ["comentario", "comentario"], NO_CLIPS, rng) for _ in range(50)} == {"faixa_cima"}
+    assert {choose_style(MEME_TABLE, ["faixa_cima", "faixa_cima"], NO_CLIPS, rng) for _ in range(50)} == {"comentario"}
+    picks = [choose_style(MEME_TABLE, [], NO_CLIPS, rng) for _ in range(1000)]
+    assert set(picks) == {"comentario", "faixa_cima"}
+    assert 540 < picks.count("faixa_cima") < 660  # 0,6 dos sorteios
+
+
+def test_the_fallback_is_repeated_only_when_nothing_else_is_left():
+    rng = random.Random(3)
+    # todo o peso caiu no faixa_cima (nenhum estilo da tabela está disponível): não há outro para pôr no lugar
+    assert choose_style({"meme_shrek": 1.0}, ["faixa_cima", "faixa_cima"], NO_CLIPS, rng) == "faixa_cima"
+    assert choose_style({"faixa_cima": 1.0}, ["faixa_cima", "faixa_cima"], NO_CLIPS, rng) == "faixa_cima"
 
 
 def test_available_styles_reports_missing_clip(tmp_path):

@@ -45,13 +45,26 @@ def available_styles(styles: dict[str, StylePreset], memes: dict[str, MemeTempla
 
 
 def choose_style(weights: dict[str, float], recent: list[str], available: set[str], rng: random.Random) -> str:
-    """Sorteio pelos pesos entre os estilos disponíveis; nunca o mesmo estilo 3 vezes seguidas no canal."""
-    candidates = [name for name, weight in weights.items() if weight > 0 and name in available]
-    if len(recent) >= 2 and recent[0] == recent[1] and recent[0] in candidates and len(candidates) > 1:
-        candidates.remove(recent[0])
-    if not candidates:
+    """Sorteio pelos pesos; nunca o mesmo estilo 3 vezes seguidas no canal enquanto houver outro para pôr no lugar.
+
+    O peso de um estilo indisponível (um meme sem o clipe) vai para o FALLBACK_STYLE, o estilo em que o vídeo dele
+    sairia: sem os clipes, a tabela meme {comentario 0.4, meme_shrek 0.3, meme_dicaprio 0.3} vira {comentario 0.4,
+    faixa_cima 0.6}, e a regra das 3 vezes continua tendo dois candidatos. Um único candidato que já saiu 2 vezes
+    seguidas também dá lugar ao FALLBACK_STYLE."""
+    pool: dict[str, float] = {}
+    for name, weight in weights.items():
+        if weight > 0:
+            target = name if name in available else FALLBACK_STYLE  # o reserva sempre dá para fazer
+            pool[target] = pool.get(target, 0.0) + weight
+    if len(recent) >= 2 and recent[0] == recent[1] and recent[0] in pool:
+        if len(pool) > 1:
+            del pool[recent[0]]
+        elif recent[0] != FALLBACK_STYLE:
+            return FALLBACK_STYLE
+    if not pool:
         return FALLBACK_STYLE
-    return rng.choices(candidates, weights=[weights[c] for c in candidates])[0]
+    names = list(pool)
+    return rng.choices(names, weights=[pool[n] for n in names])[0]
 
 
 @dataclass
