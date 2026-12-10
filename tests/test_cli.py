@@ -276,10 +276,12 @@ def test_auth_subcommands_exist():
     assert parse(["auth", "facebook", "politica", "--page-id", "123"]).page_id == "123"
     tk = parse(["auth", "tiktok", "politica", "--client-key", "K", "--client-secret", "S"])
     assert (tk.conta, tk.client_key, tk.client_secret, tk.porta_retorno) == ("politica", "K", "S", 8765)
+    # sem a opção, o client secret é pedido sem aparecer na tela (na linha de comando, ele iria para o histórico)
+    assert parse(["auth", "tiktok", "politica", "--client-key", "K"]).client_secret is None
     assert parse(["auth", "pexels"]).plataforma == "pexels"
     assert parse(["auth", "pixabay"]).plataforma == "pixabay"
     for incomplete in (["auth", "facebook", "politica"], ["auth", "instagram", "politica"],
-                       ["auth", "tiktok", "politica", "--client-key", "K"], ["auth", "twitter", "x"]):
+                       ["auth", "tiktok", "politica", "--client-secret", "S"], ["auth", "twitter", "x"]):
         with pytest.raises(SystemExit):
             parse(incomplete)
 
@@ -316,6 +318,28 @@ def test_auth_tiktok_uses_the_callback_port(monkeypatch, capsys):
     assert cli.main(argv) == 0
     assert calls == [("jogos", "K", "S", 9001)]
     assert "TikTok" in capsys.readouterr().out
+
+
+def test_auth_tiktok_asks_the_client_secret_with_getpass(monkeypatch, capsys):
+    # o client secret é um segredo: pedido sem aparecer na tela, ele não fica no histórico do terminal
+    calls, prompts = [], []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": prompts.append(prompt) or "  segredo-do-app\n")
+    monkeypatch.setattr(tiktok, "authorize",
+                        lambda account, key, secret, *, port=8765, **k: calls.append((account, key, secret)) or "x")
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K"]) == 0
+    assert calls == [("jogos", "K", "segredo-do-app")]
+    assert prompts == ["Cole o client secret do TikTok (não aparece na tela): "]
+    assert "TikTok conectado: conta jogos" in capsys.readouterr().out
+    # a opção continua valendo para scripts, e aí nada é perguntado
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K", "--client-secret", "S"]) == 0
+    assert calls[-1] == ("jogos", "K", "S") and len(prompts) == 1
+
+
+def test_auth_tiktok_with_nothing_pasted_exits_1(monkeypatch, capsys):
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "  ")
+    monkeypatch.setattr(tiktok, "authorize", lambda *a, **k: pytest.fail("não deveria abrir o navegador"))
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K"]) == 1
+    assert "não consegui conectar o TikTok (jogos): nada foi colado" in capsys.readouterr().err
 
 
 def test_auth_facebook_asks_the_user_token_with_getpass(monkeypatch, capsys):

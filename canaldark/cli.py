@@ -193,7 +193,9 @@ def _auth_facebook(args) -> str:
 def _auth_tiktok(args) -> str:
     from canaldark.publish import tiktok
 
-    tiktok.authorize(args.conta, args.client_key, args.client_secret, port=args.porta_retorno)
+    # pedido sem aparecer na tela: na linha de comando, o segredo ficaria no histórico do terminal
+    client_secret = args.client_secret or _secret("Cole o client secret do TikTok (não aparece na tela): ")
+    tiktok.authorize(args.conta, args.client_key, client_secret, port=args.porta_retorno)
     return f"TikTok conectado: conta {args.conta}"
 
 
@@ -335,7 +337,9 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(retorno em http://localhost:N/callback)")
     tk.add_argument("conta", help=ACCOUNT_HELP)
     tk.add_argument("--client-key", required=True, metavar="K", help="client key do app no TikTok for Developers")
-    tk.add_argument("--client-secret", required=True, metavar="S", help="client secret do mesmo app")
+    tk.add_argument("--client-secret", metavar="S",
+                    help="client secret do mesmo app; sem a opção, ele é pedido sem aparecer na tela, o que evita "
+                         "deixá-lo no histórico do terminal")
     tk.add_argument("--porta-retorno", type=_port, default=8765, metavar="N",
                     help="porta do endereço de retorno registrado no app (padrão: 8765)")
     for service in KEY_SERVICES:
