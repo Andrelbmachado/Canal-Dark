@@ -1,6 +1,5 @@
 """Linha de comando: run (porta, checagens, ciclo de vida), auth das redes e chaves, e o serviço do macOS."""
 import asyncio
-import fcntl
 import getpass
 import os
 import shutil
@@ -261,8 +260,7 @@ def test_run_without_channels_exits_1(tmp_path, fake_web, capsys):
 def test_run_refuses_a_second_platform_in_the_same_folder(tmp_path, fake_web, capsys):
     root = make_root(tmp_path, free_port())
     vid = asyncio.run(_seed(root, State.editando))
-    with open(root / "dados" / "plataforma.lock", "w") as held:  # a outra plataforma, rodando nesta pasta
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with cli._lock(root / "dados"):  # a outra plataforma, rodando nesta pasta
         assert cli.main(["run", "--raiz", str(root), "--porta", str(free_port())]) == 1
     assert "já está rodando" in capsys.readouterr().err
     assert asyncio.run(_state(root, vid)) == State.editando  # o recover não mexeu no trabalho da outra
@@ -511,9 +509,28 @@ def servico_repo(tmp_path, monkeypatch) -> Path:
 
 def hold_lock(repo: Path):
     """A trava de outra plataforma rodando nesta pasta (como a do `_lock` do run)."""
-    held = open(repo / "dados" / "plataforma.lock", "w")
-    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    held = cli._lock(repo / "dados")
+    assert held is not None
     return held
+
+
+def test_lock_uses_msvcrt_on_windows(tmp_path, monkeypatch):
+    # no Windows não existe fcntl: a trava usa o msvcrt.locking, sem esperar, e outra plataforma recebe None
+    calls, busy = [], []
+
+    def locking(fd, mode, nbytes):
+        calls.append((mode, nbytes))
+        if busy:
+            raise OSError("travado")
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(LK_NBLCK=2, locking=locking))
+    monkeypatch.setattr(sys, "platform", "win32")
+    handle = cli._lock(tmp_path)
+    assert handle is not None and calls == [(2, 1)]
+    handle.close()
+    busy.append(True)
+    assert cli._lock(tmp_path) is None
 
 
 def test_servico_instalar_refuses_while_a_terminal_run_holds_the_folder(tmp_path, monkeypatch, capsys, home):

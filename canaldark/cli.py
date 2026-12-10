@@ -71,11 +71,17 @@ def _lock(data: Path):
 
     Duas plataformas na mesma pasta brigariam pelos mesmos vídeos, e o recover da segunda devolveria à fila o
     trabalho em andamento da primeira."""
-    import fcntl
-
-    handle = open(data / "plataforma.lock", "w")
+    handle = open(data / "plataforma.lock", "a")  # "a": abrir não esvazia um arquivo que outro processo travou
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":  # o Windows não tem fcntl: trava o primeiro byte, sem esperar
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         return None
@@ -286,7 +292,7 @@ def _folder_free(data: Path) -> bool:
 def _cmd_service(args) -> int:
     if sys.platform != "darwin":
         return _error("o serviço usa o launchd do macOS; em outro sistema, deixe `canaldark run` rodando de outro "
-                      "jeito (por exemplo, com o systemd)")
+                      "jeito (no Windows, com o Agendador de Tarefas; no Linux, com o systemd)")
     from canaldark import service
     from canaldark.config import load_platform
 

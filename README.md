@@ -93,6 +93,30 @@ chflags nohidden .venv/lib/python3.12/site-packages/*.pth
 
 No Linux, o `canaldark run` também funciona (FFmpeg com `sudo apt install ffmpeg`); só o serviço é do macOS.
 
+## Instalação no Windows
+
+No Windows 10 ou 11, a instalação é esta. O serviço (`canaldark servico`) é só do macOS: no Windows, deixe o `canaldark run` aberto num terminal.
+
+1. **Ferramentas** (uma vez só), no PowerShell:
+   ```powershell
+   winget install -e --id Git.Git
+   winget install -e --id Python.Python.3.12
+   winget install -e --id Gyan.FFmpeg
+   winget install -e --id DenoLand.Deno
+   winget install -e --id Rclone.Rclone
+   ```
+   O `Gyan.FFmpeg` é a versão completa, com a libass e o zscale. Abra um PowerShell novo e confira: `ffmpeg -hide_banner -filters | findstr /C:" ass " /C:" tonemap " /C:" zscale "` tem que mostrar três linhas.
+2. **A pasta do v2:**
+   ```powershell
+   git clone -b feat/v1 https://github.com/Andrelbmachado/Canal-Dark.git CanalDark
+   cd CanalDark
+   py -3.12 -m venv .venv
+   .venv\Scripts\python -m pip install -e ".[ml,dev]"
+   .venv\Scripts\canaldark --help
+   ```
+   Nos comandos deste guia, troque `canaldark` por `.venv\Scripts\canaldark` e `python` por `.venv\Scripts\python`.
+3. Os tokens e as chaves ficam no Gerenciador de Credenciais do Windows, no lugar do chaveiro do macOS. Os comandos `canaldark auth` são os mesmos.
+
 ## Primeiro uso: ensaio
 
 ```bash

@@ -1,12 +1,15 @@
-"""LaunchAgent do macOS: o plist gerado e os comandos do launchctl (com um `run` falso, roda em qualquer sistema)."""
+"""LaunchAgent do macOS: o plist gerado e os comandos do launchctl (com um `run` falso; roda no macOS e no Linux, não no Windows, que não tem os.getuid)."""
 import os
 import plistlib
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from canaldark.service import LABEL, install, plist_path, plist_xml, remove
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="o serviço usa o launchd, que só existe no macOS")
 
 
 class FakeRun:

@@ -319,6 +319,7 @@ async def test_rclone_without_a_stored_password_runs_as_before(vault):
     assert await rclone(run).uso() == DriveUsage(60, 100)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="o rclone falso é um script com shebang, que o Windows não executa")
 async def test_real_rclone_process_receives_the_password(tmp_path, monkeypatch, vault):
     # o runner padrão, rodando um "rclone" de mentira que anota o RCLONE_CONFIG_PASS que recebeu
     bin_dir, seen = tmp_path / "bin", tmp_path / "visto.txt"
