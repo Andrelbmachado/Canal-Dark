@@ -94,13 +94,13 @@ def router(seen: list, statuses, *, creator: dict | None = None, creator_respons
     return handler
 
 
-async def _upload(handler, video, *, modo: str, description: str = "Legenda #tag"):
+async def _upload(handler, video, *, modo: str, description: str = "Legenda #tag", **kwargs):
     async def on_progress(p):
         pass
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await tt.TikTokUploader("teste", modo=modo, client=client).upload(
-            video, "Título", description, ["#tag"], on_progress)
+            video, "Título", description, ["#tag"], on_progress, **kwargs)
 
 
 @pytest.fixture
@@ -160,6 +160,26 @@ async def test_direct_post_uses_creator_privacy(video, options, expected):
     assert body["source_info"] == {"source": "FILE_UPLOAD", "video_size": 3, "chunk_size": 3, "total_chunk_count": 1}
     assert (put.headers["Content-Range"], put.content) == ("bytes 0-2/3", b"abc")
     assert len(polls) == 2
+
+
+@pytest.mark.parametrize("modo,expected", [
+    ("rascunho", ("PUB1", "", "rascunho")),
+    ("publicar", ("PUB1", "https://www.tiktok.com/@canal_teste", "publicado")),
+])
+async def test_on_sent_comes_after_the_file_before_the_status_checks(video, modo, expected):
+    # com o arquivo inteiro no TikTok, o rascunho ou o post já existe: a etapa grava o destino antes das checagens do
+    # status, que levam até 10 min e podem ser cortadas por uma parada
+    seen, sent = [], []
+    creator = {"creator_username": "canal_teste", "privacy_level_options": ["PUBLIC_TO_EVERYONE"]}
+
+    async def on_sent(res):
+        sent.append(([r.method for r in seen], (res.id_externo, res.url, res.status)))
+
+    await _upload(router(seen, iter(["PROCESSING_UPLOAD", "SEND_TO_USER_INBOX" if modo == "rascunho"
+                                     else "PUBLISH_COMPLETE"]), creator=creator), video, modo=modo, on_sent=on_sent)
+    ((methods, result),) = sent
+    assert methods[-1] == "PUT" and result == expected
+    assert [r.method for r in seen][len(methods):] == ["POST", "POST"]  # as duas checagens vêm depois
 
 
 async def test_direct_post_without_username_has_empty_url(video):

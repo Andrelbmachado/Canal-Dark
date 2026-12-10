@@ -97,6 +97,7 @@ class Pipeline:
         # (canal ou None = todos, etapa ou None = todas) → até quando (com fuso), ou None = até retomar
         self.paused: dict[tuple[str | None, str | None], datetime | None] = {}
         self._tasks: list[asyncio.Task] = []
+        self._jobs: set[asyncio.Task] = set()  # os "Publicar agora" em andamento: o stop() espera por eles também
         self._capture_locks: dict[str, asyncio.Lock] = {}
         ctx.active = self.active
 
@@ -151,6 +152,17 @@ class Pipeline:
         await self._log("captacao", f"[{channel}] buscando agora")
         return await self._capture(channel)
 
+    # ---- publicação -----------------------------------------------------------------------
+
+    async def publish_now(self, video_id: int):
+        """O "Publicar agora": roda fora da requisição, como um trabalho que o stop() espera. Ao desligar, o uvicorn
+        cancela a requisição e o banco fecha logo depois; um envio cortado assim poderia postar o vídeo sem ninguém
+        gravar, e a volta postaria de novo. Devolve o estado final (o mesmo do publish_stage.publish_now)."""
+        job = asyncio.create_task(publish_stage.publish_now(self.ctx, video_id), name=f"canaldark: publicar {video_id}")
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+        return await asyncio.shield(job)
+
     async def _capture_loop(self, channel: str) -> None:
         """Capta ao ligar e depois a cada intervalo_captacao_min; pula a vez se a captação do canal está pausada."""
         while not self.ctx.stop.is_set():
@@ -184,16 +196,22 @@ class Pipeline:
 
     async def stop(self) -> None:
         """Pede para tudo parar; quem continuar no meio de um vídeo depois de STOP_TIMEOUT é cancelado (o FFmpeg e o
-        rclone morrem junto, e na próxima vez o recover devolve o vídeo à fila)."""
+        rclone morrem junto, e na próxima vez o recover devolve o vídeo à fila).
+
+        Um envio a uma rede não é cortado no meio: cancelada, a publicação ainda espera até UPLOAD_GRACE o envio
+        terminar e ser gravado (veja publish_stage._shielded), e o gather abaixo espera por ela."""
         self.ctx.stop.set()
         tasks, self._tasks = self._tasks, []
+        started = bool(tasks)
+        tasks += list(self._jobs)
         if not tasks:
             return
         _, pending = await asyncio.wait(tasks, timeout=STOP_TIMEOUT)
         for task in pending:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await self._log("sistema", "plataforma parada")
+        if started:
+            await self._log("sistema", "plataforma parada")
 
     def _spawn(self, label: str, work: Callable[[], Awaitable[None]]) -> None:
         self._tasks.append(asyncio.create_task(self._keep_running(label, work), name=f"canaldark: {label}"))

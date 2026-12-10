@@ -316,6 +316,82 @@ def test_auth_youtube_needs_the_client_secret_file(tmp_path, monkeypatch, capsys
 # ---- servico ------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """HOME temporário: o teste nunca acha (nem para) o serviço de verdade em ~/Library/LaunchAgents."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return tmp_path / "home"
+
+
+def servico_repo(tmp_path, monkeypatch) -> Path:
+    """Pasta do Canal Dark com o .venv, num "macOS" e com a pasta atual nela."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    repo = tmp_path / "repo"
+    (repo / ".venv" / "bin").mkdir(parents=True)
+    (repo / ".venv" / "bin" / "canaldark").write_text("", encoding="utf-8")
+    (repo / "dados").mkdir()
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def hold_lock(repo: Path):
+    """A trava de outra plataforma rodando nesta pasta (como a do `_lock` do run)."""
+    held = open(repo / "dados" / "plataforma.lock", "w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return held
+
+
+def test_servico_instalar_refuses_while_a_terminal_run_holds_the_folder(tmp_path, monkeypatch, capsys, home):
+    # com o `canaldark run` do terminal ligado, o serviço não pegaria a trava e o launchd o religaria sem parar
+    repo = servico_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("não deveria instalar"))
+    with hold_lock(repo):
+        assert cli.main(["servico", "instalar"]) == 1
+    assert "pare o `canaldark run` do terminal antes" in capsys.readouterr().err
+
+
+def test_servico_instalar_waits_for_the_old_service_to_let_go(tmp_path, monkeypatch, capsys, home):
+    # reinstalar (por exemplo, para sair do ensaio): o serviço antigo para e solta a trava, o que pode levar até 2 min
+    # com um envio em andamento, e só então o novo liga
+    repo = servico_repo(tmp_path, monkeypatch)
+    service.plist_path().parent.mkdir(parents=True)
+    service.plist_path().write_text("", encoding="utf-8")
+    held = hold_lock(repo)
+    calls = []
+
+    def running(**kwargs):
+        calls.append("running")
+        if calls.count("running") == 3:
+            held.close()  # o serviço antigo terminou o envio e saiu
+        return not held.closed
+
+    monkeypatch.setattr(cli, "SERVICE_POLL", 0.01)
+    monkeypatch.setattr(service, "stop", lambda **k: calls.append("stop"))
+    monkeypatch.setattr(service, "running", running)
+    monkeypatch.setattr(service, "install",
+                        lambda r, port, ensaio, **k: calls.append("install") or tmp_path / "x.plist")
+    try:
+        assert cli.main(["servico", "instalar"]) == 0
+    finally:
+        held.close()
+    assert calls[0] == "stop" and calls[-1] == "install" and calls.count("install") == 1
+    assert "Parando o serviço" in capsys.readouterr().out
+
+
+def test_servico_instalar_refuses_when_the_folder_stays_busy_without_the_service(tmp_path, monkeypatch, capsys,
+                                                                                 home):
+    # o plist existe, mas o serviço não está rodando: quem segura a pasta é um `canaldark run` do terminal
+    repo = servico_repo(tmp_path, monkeypatch)
+    service.plist_path().parent.mkdir(parents=True)
+    service.plist_path().write_text("", encoding="utf-8")
+    monkeypatch.setattr(service, "stop", lambda **k: None)
+    monkeypatch.setattr(service, "running", lambda **k: False)
+    monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("não deveria instalar"))
+    with hold_lock(repo):
+        assert cli.main(["servico", "instalar"]) == 1
+    assert "pare o `canaldark run` do terminal antes" in capsys.readouterr().err
+
+
 def test_servico_only_on_macos(monkeypatch, capsys):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("não deveria instalar"))
@@ -325,7 +401,7 @@ def test_servico_only_on_macos(monkeypatch, capsys):
     assert "macOS" in capsys.readouterr().err
 
 
-def test_servico_instalar_uses_this_folder_and_the_platform_port(tmp_path, monkeypatch, capsys):
+def test_servico_instalar_uses_this_folder_and_the_platform_port(tmp_path, monkeypatch, capsys, home):
     monkeypatch.setattr(sys, "platform", "darwin")
     repo = tmp_path / "repo"
     (repo / ".venv" / "bin").mkdir(parents=True)
@@ -350,7 +426,7 @@ def test_servico_instalar_needs_the_venv(tmp_path, monkeypatch, capsys):
     assert ".venv/bin/canaldark" in capsys.readouterr().err
 
 
-def test_servico_instalar_reports_launchctl_failure(tmp_path, monkeypatch, capsys):
+def test_servico_instalar_reports_launchctl_failure(tmp_path, monkeypatch, capsys, home):
     monkeypatch.setattr(sys, "platform", "darwin")
     (tmp_path / ".venv" / "bin").mkdir(parents=True)
     (tmp_path / ".venv" / "bin" / "canaldark").write_text("", encoding="utf-8")

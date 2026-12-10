@@ -201,7 +201,8 @@ class TikTokUploader:
         self.modo = modo
         self.client = client
 
-    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False) -> PublishResult:
+    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False, *,
+                     on_sent=None) -> PublishResult:
         client = self.client or httpx.AsyncClient(timeout=120)
         try:
             token = _Token(self.account, client,
@@ -225,11 +226,16 @@ class TikTokUploader:
             publish_id = init["publish_id"]
             await on_progress(5)
             await self._send(client, init["upload_url"], video, size, chunk, total, on_progress)
+            if on_sent is not None:  # the whole file is with TikTok: the draft (or the post) exists from here
+                await on_sent(self._result(publish_id, username, None))
             final = await self._wait(token, publish_id)
             await on_progress(100)
         finally:
             if self.client is None:
                 await client.aclose()
+        return self._result(publish_id, username, final)
+
+    def _result(self, publish_id: str, username: str, final: str | None) -> PublishResult:
         if self.modo == "rascunho" or final == "SEND_TO_USER_INBOX":
             return PublishResult(id_externo=publish_id, url="", status="rascunho")
         return PublishResult(id_externo=publish_id, url=f"https://www.tiktok.com/@{username}" if username else "")

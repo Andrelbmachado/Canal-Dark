@@ -573,8 +573,8 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
     @app.post("/api/videos/{video_id}/publish-now")
     async def publish_now(video_id: int):
         await must_get(video_id)
-        try:
-            estado = await publish_stage.publish_now(ctx, video_id)
+        try:  # through the pipeline: a stop waits for an upload under way instead of cutting it with the request
+            estado = await pipeline.publish_now(video_id)
         except publish_stage.PublishBlocked as e:
             raise HTTPException(409, str(e)) from None
         return {"ok": True, "estado": estado.value}

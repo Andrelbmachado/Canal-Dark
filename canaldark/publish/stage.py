@@ -1,7 +1,7 @@
 """Publish stage: post each edited video to its destinations at the channel's slots, then archive it in the Drive."""
 import asyncio
 import shutil
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,13 @@ COOLDOWN_AFTER_LIMIT = timedelta(hours=1)
 URGENT_SCORE = 12.0
 IDLE_SLEEP = 15  # publishing follows the channel slots: no need to poll faster
 ARCHIVE_IDLE_SLEEP = 3
+# a stop waits this long for an upload under way: cut in the middle, the network may still post the video, and the
+# restart would post it again (the service's ExitTimeOut leaves room for it)
+UPLOAD_GRACE = 120
+CANCEL_GRACE = 10  # past UPLOAD_GRACE, what the abandoned upload gets to unwind
 POSTED = ("publicado", "rascunho")
 RESOLVED = (*POSTED, "pulado")
+FAILED = "falhou"  # the network took the video, then reported a failure: not resolved, so the retry sends it again
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok"}
 _DESTINATIONS = TypeAdapter(list[Destination])
 
@@ -42,13 +47,17 @@ class DryRunUploader:
     def __init__(self, platform: str, out_dir: Path):
         self.platform, self.out_dir = platform, out_dir
 
-    async def upload(self, video, title, description, tags, on_progress, synthetic=False) -> PublishResult:
+    async def upload(self, video, title, description, tags, on_progress, synthetic=False, *,
+                     on_sent=None) -> PublishResult:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         dest = self.out_dir / f"{self.platform}-{video.parent.name}-{video.name}"
         await asyncio.to_thread(shutil.copyfile, video, dest)
         dest.with_suffix(".txt").write_text(f"{title}\n\n{description}\n\n{' '.join(tags)}", encoding="utf-8")
         await on_progress(100)
-        return PublishResult(id_externo="ensaio", url=f"file://{dest.resolve()}")
+        result = PublishResult(id_externo="ensaio", url=f"file://{dest.resolve()}")
+        if on_sent is not None:
+            await on_sent(result)
+        return result
 
 
 def _tiktok_mode(ctx: Ctx, account: str) -> str:
@@ -277,6 +286,114 @@ async def _record(db, video_id: int, dest: Destination, *, status: str, id_exter
     await db.commit()
 
 
+async def _hold(ctx: Ctx, dest: Destination, name: str, e: Exception, video_id: int) -> None:
+    """AuthExpired pauses the account until it is reconnected; RetryLater rests it for COOLDOWN_AFTER_LIMIT."""
+    key = (dest.plataforma, dest.conta)
+    if isinstance(e, AuthExpired):
+        ctx.paused_accounts.add(key)
+        msg = f"{name}: {e} — reconecte com `{reconnect_command(dest.plataforma, dest.conta)}`"
+    else:
+        ctx.cooldown[key] = datetime.now(timezone.utc) + COOLDOWN_AFTER_LIMIT
+        msg = f"{name}: {e}; tento de novo em 1 h"
+    await ctx.bus.log("publicacao", msg, "aviso", video_id)
+
+
+async def _announce(ctx: Ctx, video_id: int, name: str, res: PublishResult) -> None:
+    if res.status == "rascunho":
+        msg = f"{name}: rascunho na caixa de entrada do app; poste pelo celular com a legenda e os créditos"
+    else:
+        msg = f"publicado no {name}" + (f": {res.url}" if res.url else "")
+    await ctx.bus.log("publicacao", msg, video_id=video_id)
+    if res.motivo:  # it went out, but not as expected (a video the YouTube left private)
+        await ctx.bus.log("publicacao", f"{name}: {res.motivo}", "aviso", video_id)
+
+
+async def _send(ctx: Ctx, row: VideoRow, dest: Destination, name: str, uploader, video: Path, title: str,
+                text: str, tags: list[str], on_progress) -> PublishResult:
+    """One upload, recorded the moment the network accepts the video (on_sent) and again with its final result.
+
+    Once the video is accepted, an AuthExpired or RetryLater (a status check refused) holds the account but keeps the
+    post; any other failure marks the destination "falhou" (not resolved: the retry sends the video again)."""
+    sent: PublishResult | None = None
+    when: str | None = None
+
+    async def on_sent(res: PublishResult) -> None:
+        nonlocal sent, when
+        if sent is not None:
+            return
+        stamp = now_iso()
+        await _record(ctx.db, row.id, dest, status=res.status, id_externo=res.id_externo, url=res.url,
+                      motivo=res.motivo, publicado_em=stamp)
+        sent, when = res, stamp
+        await _announce(ctx, row.id, name, res)
+
+    try:
+        res = await uploader.upload(video, title, text, tags, on_progress, synthetic=False, on_sent=on_sent)
+    except (AuthExpired, RetryLater) as e:
+        if sent is None:
+            raise
+        await _hold(ctx, dest, name, e, row.id)
+        return sent
+    except Exception as e:
+        if sent is not None:
+            await _record(ctx.db, row.id, dest, status=FAILED, id_externo=sent.id_externo, url=sent.url,
+                          motivo=f"falha ao publicar no {name}: {e}")
+        raise
+    if sent is None:  # an uploader that reports only at the end
+        await on_sent(res)
+    else:  # the final word: the checks after the post may have brought the link (Instagram) or another status
+        await _record(ctx.db, row.id, dest, status=res.status, id_externo=res.id_externo, url=res.url,
+                      motivo=res.motivo, publicado_em=when)
+        if res.motivo and res.motivo != sent.motivo:
+            await ctx.bus.log("publicacao", f"{name}: {res.motivo}", "aviso", row.id)
+    return res
+
+
+async def _outlast(task: asyncio.Future, deadline: float) -> None:
+    """Waits for `task` until the loop time `deadline`, ignoring the cancellations that arrive meanwhile."""
+    loop = asyncio.get_running_loop()
+    while not task.done():
+        left = deadline - loop.time()
+        if left <= 0:
+            return
+        try:
+            await asyncio.wait({task}, timeout=left)
+        except asyncio.CancelledError:
+            pass  # a stop that insists: the deadline still holds
+
+
+async def _note(ctx: Ctx, msg: str, level: str, video_id: int) -> None:
+    """Logs without ever raising, not even on a repeated cancellation (used while a stop waits for an upload)."""
+    try:
+        await ctx.bus.log("publicacao", msg, level, video_id)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
+async def _shielded(ctx: Ctx, job: Awaitable[PublishResult], name: str, video_id: int) -> PublishResult:
+    """Runs one upload as its own task. A stop (a cancel) does not abandon it: cut in the middle, the network may post
+    the video anyway, and the restart would post it again. So the cancel waits up to UPLOAD_GRACE for the upload to
+    end and be recorded, however often it is repeated, and only then gives the upload up and goes on cancelling."""
+    task = asyncio.ensure_future(job)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.done():
+            raise
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + UPLOAD_GRACE
+        await _note(ctx, f"a plataforma está parando: espero o envio ao {name} terminar (até "
+                         f"{max(1, round(UPLOAD_GRACE / 60))} min) para não postar o vídeo duas vezes", "aviso",
+                    video_id)
+        await _outlast(task, deadline)
+        if not task.done():
+            task.cancel()
+            await _outlast(task, loop.time() + CANCEL_GRACE)
+        elif not task.cancelled() and task.exception() is not None:  # the video stays queued for the restart
+            await _note(ctx, f"falha ao publicar no {name}: {task.exception()}", "erro", video_id)
+        raise
+
+
 async def publish_video(ctx: Ctx, row: VideoRow) -> State:
     """Posts to every destination still pending; publicado when all are resolved, editado while some wait."""
     try:
@@ -313,6 +430,12 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
     text = caption(row, cfg)
     waiting = False
     for n, dest in enumerate(pending):
+        if ctx.stop.is_set():  # a stop never starts another upload: the networks left get the video after the restart
+            await transition(ctx.db, row.id, State.editado)
+            await ctx.bus.publish("video.estado", {"id": row.id, "estado": State.editado.value})
+            await ctx.bus.log("publicacao", f"[{row.canal}] a plataforma está parando: as redes que faltam recebem o "
+                                            "vídeo quando ela voltar", video_id=row.id)
+            return State.editado
         name = f"{NAMES.get(dest.plataforma, dest.plataforma)} ({dest.conta})"
         if not is_connected(dest):
             await _record(ctx.db, row.id, dest, status="pulado", motivo="conta não conectada")
@@ -334,30 +457,15 @@ async def _publish(ctx: Ctx, row: VideoRow) -> State:
             await ctx.bus.progress(row.id, (n + pct / 100) / len(pending) * 100)
 
         try:
-            res = await uploader.upload(video, title, text, cfg.hashtags, on_progress, synthetic=False)
-        except AuthExpired as e:
-            ctx.paused_accounts.add((dest.plataforma, dest.conta))
-            await ctx.bus.log("publicacao", f"{name}: {e} — reconecte com "
-                                            f"`{reconnect_command(dest.plataforma, dest.conta)}`", "aviso", row.id)
-            waiting = True
-            continue
-        except RetryLater as e:
-            ctx.cooldown[(dest.plataforma, dest.conta)] = datetime.now(timezone.utc) + COOLDOWN_AFTER_LIMIT
-            await ctx.bus.log("publicacao", f"{name}: {e}; tento de novo em 1 h", "aviso", row.id)
+            await _shielded(ctx, _send(ctx, row, dest, name, uploader, video, title, text, cfg.hashtags,
+                                       on_progress), name, row.id)
+        except (AuthExpired, RetryLater) as e:  # refused before the network took the video
+            await _hold(ctx, dest, name, e, row.id)
             waiting = True
             continue
         except Exception as e:
             await _fail(ctx, row.id, f"falha ao publicar no {name}: {e}")
             return State.erro
-        await _record(ctx.db, row.id, dest, status=res.status, id_externo=res.id_externo, url=res.url,
-                      motivo=res.motivo, publicado_em=now_iso())
-        if res.status == "rascunho":
-            msg = f"{name}: rascunho na caixa de entrada do app; poste pelo celular com a legenda e os créditos"
-        else:
-            msg = f"publicado no {name}" + (f": {res.url}" if res.url else "")
-        await ctx.bus.log("publicacao", msg, video_id=row.id)
-        if res.motivo:  # it went out, but not as expected (a video the YouTube left private)
-            await ctx.bus.log("publicacao", f"{name}: {res.motivo}", "aviso", row.id)
 
     final = State.editado if waiting else State.publicado
     await transition(ctx.db, row.id, final)

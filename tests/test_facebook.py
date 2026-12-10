@@ -66,14 +66,14 @@ def graph_router(statuses, seen, start_response=None):
     return handler
 
 
-async def _upload(handler, video, progress=None):
+async def _upload(handler, video, progress=None, **kwargs):
     async def on_progress(p):
         if progress is not None:
             progress.append(p)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         return await fb.FacebookUploader("teste", client=client).upload(video, "Título", "Legenda #tag", ["#tag"],
-                                                                         on_progress)
+                                                                         on_progress, **kwargs)
 
 
 @pytest.fixture
@@ -101,6 +101,21 @@ async def test_three_phase_upload(video):
     assert len(polls) == 2
     assert all((p.url.params["fields"], p.url.params["access_token"]) == ("status", "PTK") for p in polls)
     assert progress[-1] == 100
+
+
+async def test_on_sent_comes_right_after_finish_before_the_status_checks(video):
+    # o Reel sai no finish (video_state=PUBLISHED): a etapa grava o destino antes das checagens do status, que levam
+    # até 10 min e podem ser cortadas por uma parada
+    statuses = iter([{"video_status": "processing", "publishing_phase": {"status": "in_progress"}},
+                     {"video_status": "ready", "publishing_phase": {"status": "complete"}}])
+    seen, sent = [], []
+
+    async def on_sent(res):
+        sent.append(([r.method for r in seen], res.id_externo, res.url, res.status))
+
+    await _upload(graph_router(statuses, seen), video, on_sent=on_sent)
+    assert sent == [(["POST", "POST", "POST"], "V9", "https://www.facebook.com/reel/V9", "publicado")]
+    assert [r.method for r in seen] == ["POST", "POST", "POST", "GET", "GET"]
 
 
 async def test_publishing_phase_complete_also_finishes(video):

@@ -72,7 +72,8 @@ class FacebookUploader:
         self.account = account
         self.client = client
 
-    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False) -> PublishResult:
+    async def upload(self, video: Path, title, description, tags, on_progress, synthetic=False, *,
+                     on_sent=None) -> PublishResult:
         secret = load_secret("facebook", self.account)
         token, page = secret["token"], secret["page_id"]
         client = self.client or httpx.AsyncClient(timeout=120)
@@ -88,10 +89,13 @@ class FacebookUploader:
             _check(await client.post(f"{GRAPH}/{page}/video_reels", data={
                 "upload_phase": "finish", "video_id": video_id, "video_state": "PUBLISHED",
                 "description": description, "access_token": token}), self.account)
+            result = PublishResult(id_externo=video_id, url=f"https://www.facebook.com/reel/{video_id}")
+            if on_sent is not None:  # video_state=PUBLISHED: the Reel goes out on its own from here
+                await on_sent(result)
             await on_progress(70)
             await self._wait_ready(client, video_id, token)
             await on_progress(100)
-            return PublishResult(id_externo=video_id, url=f"https://www.facebook.com/reel/{video_id}")
+            return result
         finally:
             if self.client is None:
                 await client.aclose()

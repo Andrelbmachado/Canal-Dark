@@ -40,7 +40,7 @@ _n = itertools.count(1)
 
 
 class FakePipeline:
-    """O que o painel usa do Pipeline da T6: o ctx, as pausas e o "Buscar agora"."""
+    """O que o painel usa do Pipeline da T6: o ctx, as pausas, o "Buscar agora" e o "Publicar agora"."""
 
     def __init__(self, ctx, novos: int = 3):
         self.ctx, self.novos = ctx, novos
@@ -63,6 +63,9 @@ class FakePipeline:
         self.ctx.cfgs[channel]  # KeyError para canal desconhecido, como o Pipeline
         self.captured.append(channel)
         return self.novos
+
+    async def publish_now(self, video_id: int):
+        return await publish_stage.publish_now(self.ctx, video_id)  # o Pipeline só o roda fora da requisição
 
 
 class MemoryKeyring(KeyringBackend):

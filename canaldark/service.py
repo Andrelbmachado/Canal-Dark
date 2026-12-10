@@ -9,6 +9,10 @@ from pathlib import Path
 LABEL = "com.canaldark.plataforma"
 # o ffmpeg-full (com libass, para o karaokê) não entra no PATH do Homebrew, e o launchd não lê o PATH do terminal
 PATH = "/opt/homebrew/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+# segundos entre o SIGTERM e o SIGKILL do launchd: a parada espera até 2 min (UPLOAD_GRACE da publicação) um envio em
+# andamento terminar, porque um envio cortado pode virar post e sair de novo na volta
+EXIT_TIMEOUT = 180
+THROTTLE = 60  # quem cai ao subir (pasta ocupada, config quebrada) é religado a cada minuto, não a cada 10 s
 
 
 def plist_path() -> Path:
@@ -26,6 +30,8 @@ def plist_xml(repo: Path, executable: Path, port: int, ensaio: bool) -> str:
         "EnvironmentVariables": {"PATH": PATH, "PYTHONPATH": str(repo)},
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ExitTimeOut": EXIT_TIMEOUT,
+        "ThrottleInterval": THROTTLE,
         "StandardOutPath": str(repo / "dados" / "plataforma.log"),
         "StandardErrorPath": str(repo / "dados" / "plataforma.err"),
     }
@@ -42,7 +48,7 @@ def install(repo: Path, port: int, ensaio: bool, run=subprocess.run) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     (repo / "dados").mkdir(parents=True, exist_ok=True)  # o launchd abre os logs, mas não cria a pasta
     path.write_text(plist_xml(repo, repo / ".venv" / "bin" / "canaldark", port, ensaio), encoding="utf-8")
-    run(["launchctl", "bootout", _target()], capture_output=True, text=True)  # falha se não estava carregado: tudo bem
+    stop(run)
     done = run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(path)], capture_output=True, text=True)
     if done.returncode != 0:
         detail = (done.stderr or done.stdout or "").strip() or "sem detalhes"
@@ -51,7 +57,18 @@ def install(repo: Path, port: int, ensaio: bool, run=subprocess.run) -> Path:
     return path
 
 
+def stop(run=subprocess.run) -> None:
+    """Para o serviço (o launchd manda SIGTERM e espera até EXIT_TIMEOUT); o plist fica. Sem serviço carregado, o
+    launchctl falha, e tudo bem."""
+    run(["launchctl", "bootout", _target()], capture_output=True, text=True)
+
+
+def running(run=subprocess.run) -> bool:
+    """True enquanto o launchd tem o serviço carregado, inclusive enquanto ele termina de parar."""
+    return run(["launchctl", "print", _target()], capture_output=True, text=True).returncode == 0
+
+
 def remove(run=subprocess.run) -> None:
     """Para o serviço e apaga o plist; sem serviço instalado, não faz nada."""
-    run(["launchctl", "bootout", _target()], capture_output=True, text=True)
+    stop(run)
     plist_path().unlink(missing_ok=True)

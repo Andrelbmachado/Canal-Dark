@@ -213,6 +213,34 @@ def _cmd_auth(args) -> int:
 
 # ---- servico -----------------------------------------------------------------------------------------
 
+SERVICE_POLL = 0.5  # segundos entre duas olhadas na trava enquanto o serviço antigo termina de parar
+
+
+def _folder_free(data: Path) -> bool:
+    """Para o serviço desta pasta, se houver um, e espera ele soltar dados/plataforma.lock (com um envio em
+    andamento, a parada leva até 2 min). False se a trava continua com outro processo: um `canaldark run` no terminal.
+
+    Ligado com a pasta ocupada, o serviço sairia na hora, e o launchd o religaria sem parar."""
+    import time
+
+    from canaldark import service
+
+    data.mkdir(parents=True, exist_ok=True)
+    installed = service.plist_path().exists()
+    if installed:
+        print("Parando o serviço atual (um envio em andamento pode levar até 2 min para terminar)…", flush=True)
+        service.stop()
+    deadline = time.monotonic() + service.EXIT_TIMEOUT + 10
+    while True:
+        stopping = installed and service.running()  # antes da trava: o serviço a solta ao sair
+        lock = _lock(data)
+        if lock is not None:
+            lock.close()
+            return True
+        if not stopping or time.monotonic() >= deadline:
+            return False
+        time.sleep(SERVICE_POLL)
+
 
 def _cmd_service(args) -> int:
     if sys.platform != "darwin":
@@ -235,6 +263,9 @@ def _cmd_service(args) -> int:
                       "criar o .venv e instalar o pacote nele (veja o README)")
     try:
         port = args.porta or load_platform(repo / "plataforma.yaml").porta
+        if not _folder_free(repo / "dados"):
+            return _error("a plataforma já está rodando nesta pasta: pare o `canaldark run` do terminal antes (Ctrl+C) "
+                          "e rode `canaldark servico instalar` de novo")
         path = service.install(repo, port, args.ensaio)
     except (ValueError, RuntimeError, OSError) as e:
         return _error(f"não consegui instalar o serviço: {e}")

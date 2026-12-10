@@ -1,9 +1,12 @@
 """Etapa de publicação: destinos, legenda, contas conectadas, limites, horário, ensaio e arquivamento no Drive."""
 import asyncio
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 import keyring
 import pytest
 from keyring.backend import KeyringBackend
@@ -526,6 +529,189 @@ async def test_archive_worker_respects_paused_channel(ctx, monkeypatch):
 
     await _run(ctx, stage.archive_worker, until=never, timeout=0.2)
     assert (await get_video(ctx.db, vid)).estado == State.publicado
+
+
+# ---- parada no meio de um envio ------------------------------------------------
+
+
+class ThreadUploader:
+    """Como o YouTubeUploader: o envio inteiro roda numa thread, e cancelar a tarefa não para a thread."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.done, self.started = seconds, [], threading.Event()
+
+    async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+        def send():
+            self.started.set()
+            time.sleep(self.seconds)  # os bytes subindo
+            self.done.append(Path(video).name)  # o envio terminou: o Short está no ar
+            return PublishResult(id_externo=f"yt{len(self.done)}", url="https://youtube.com/shorts/x")
+
+        return await asyncio.to_thread(send)
+
+
+async def test_worker_cancelled_mid_upload_records_it_and_never_posts_twice(ctx, cfg_factory):
+    # R3.2: o stop cancela o trabalhador no meio do envio ao YouTube, e a thread termina o envio mesmo assim. Depois do
+    # recover, a volta seguinte não pode mandar o mesmo vídeo de novo
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    up = ThreadUploader(0.3)
+    ctx.get_uploader = lambda platform, account: up
+    vid = await seed(ctx)
+    worker = asyncio.create_task(stage.publish_worker(ctx))
+    assert await asyncio.to_thread(up.started.wait, 5)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(worker, 5)
+    deadline = time.monotonic() + 5
+    while not up.done and time.monotonic() < deadline:  # o Short vai ao ar mesmo com a tarefa cancelada
+        await asyncio.sleep(0.01)
+
+    assert await recover(ctx.db) == 1
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert up.done == ["final.mp4"]
+    assert list((await pubs(ctx, vid)).values()) == [("teste", "publicado", None, "https://youtube.com/shorts/x")]
+
+
+async def test_stop_during_an_upload_starts_no_other(ctx):
+    # parada pedida durante o envio ao YouTube: nenhuma rede nova começa; o vídeo volta para editado e as outras redes
+    # recebem o vídeo quando a plataforma voltar
+    ups = uploaders(ctx)
+    youtube = ups["youtube"].upload
+
+    async def stopping(*args, **kwargs):
+        ctx.stop.set()  # o André parou a plataforma enquanto o YouTube recebia o vídeo
+        return await youtube(*args, **kwargs)
+
+    ups["youtube"].upload = stopping
+    vid = await seed(ctx)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.editado
+    assert [p for p in PLATFORMS if ups[p].calls] == ["youtube"]
+    assert (await get_video(ctx.db, vid)).estado == State.editado
+    assert {k: v[1] for k, v in (await pubs(ctx, vid)).items()} == {"youtube": "publicado"}
+
+    ctx.stop.clear()  # a plataforma voltou
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    assert all(len(ups[p].calls) == 1 for p in PLATFORMS)
+
+
+async def test_stop_waits_for_the_upload_under_way_even_when_asked_again(ctx, cfg_factory):
+    # cortado no meio, o envio pode virar post mesmo assim, e a volta postaria de novo: a parada espera o envio
+    # terminar e gravá-lo, e nem um segundo pedido de parada apressa a espera
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Slow:
+        async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+            started.set()
+            await release.wait()
+            return PublishResult(id_externo="yt1", url="https://youtube.com/shorts/yt1")
+
+    ctx.get_uploader = lambda platform, account: Slow()
+    vid = await seed(ctx)
+    task = asyncio.create_task(publish_video(ctx, await claim_due(ctx, now())))
+    await asyncio.wait_for(started.wait(), 5)
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0.05)
+    assert not task.done()  # ainda esperando o envio
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert (await pubs(ctx, vid))["youtube"][1] == "publicado"
+    assert any("espero o envio ao YouTube (teste) terminar" in m for m in await log_messages(ctx))
+
+
+async def test_upload_still_running_at_the_deadline_is_given_up(ctx, cfg_factory, monkeypatch):
+    monkeypatch.setattr(stage, "UPLOAD_GRACE", 0.2)
+    ctx.cfgs["teste"] = cfg_factory(contas={"youtube": "teste"})
+    started, gave_up = asyncio.Event(), asyncio.Event()
+
+    class Stuck:
+        async def upload(self, video, title, description, tags, on_progress, synthetic=False, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                gave_up.set()
+                raise
+
+    ctx.get_uploader = lambda platform, account: Stuck()
+    vid = await seed(ctx)
+    task = asyncio.create_task(publish_video(ctx, await claim_due(ctx, now())))
+    await asyncio.wait_for(started.wait(), 5)
+    began = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    waited = time.monotonic() - began
+    assert gave_up.is_set() and 0.15 < waited < 2
+    assert await pubs(ctx, vid) == {}
+
+
+def facebook_graph(polls: list, finishes: list):
+    """A Graph API do Facebook, sem rede: start, rupload e finish dão certo; cada status vem, em ordem, de `polls`."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url.copy_with(query=None))
+        if request.method == "POST" and url.endswith("/123/video_reels"):
+            if b"upload_phase=start" in request.content:
+                return httpx.Response(200, json={"video_id": "V9"})
+            finishes.append(request)
+            return httpx.Response(200, json={"success": True})
+        if request.method == "POST" and "rupload.facebook.com" in url:
+            return httpx.Response(200, json={"success": True})
+        if request.method == "GET" and url.endswith("/V9"):
+            return httpx.Response(200, json={"status": polls.pop(0)})
+        return httpx.Response(404, json={"error": {"message": f"rota inesperada: {request.method} {url}"}})
+    return handler
+
+
+async def test_facebook_failure_after_finish_leaves_the_destination_open(ctx, cfg_factory, vault, monkeypatch):
+    # o Reel saiu no finish, e a checagem do status disse depois que o processamento falhou: o destino fica "falhou"
+    # (fora dos resolvidos), o vídeo vai para erro, e o "Tentar de novo" envia o Reel outra vez
+    from canaldark.publish import facebook as fb
+
+    monkeypatch.setattr(fb, "POLL_EVERY", 0)
+    ctx.dry_run = False
+    ctx.cfgs["teste"] = cfg_factory(contas={"facebook": "teste"})
+    save_secret("facebook", "teste", {"token": "PTK", "page_id": "123"})
+    broken = {"video_status": "error",
+              "processing_phase": {"status": "error", "error": {"message": "vídeo corrompido"}}}
+    polls, finishes = [broken], []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(facebook_graph(polls, finishes)))
+    uploader = FacebookUploader("teste", client=client)
+    ctx.get_uploader = lambda platform, account: uploader
+    vid = await seed(ctx)
+    try:
+        assert await publish_video(ctx, await claim_due(ctx, now())) == State.erro
+        _, status, motivo, _ = (await pubs(ctx, vid)).get("facebook", (None,) * 4)
+        assert status == "falhou" and status not in stage.RESOLVED and "vídeo corrompido" in motivo
+        v = await get_video(ctx.db, vid)
+        assert (v.estado, v.fila_erro) == (State.erro, State.editado) and "vídeo corrompido" in v.erro
+
+        await transition(ctx.db, vid, State.editado)  # "Tentar de novo"
+        polls.append({"video_status": "ready", "publishing_phase": {"status": "complete"}})
+        assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+        assert len(finishes) == 2 and (await pubs(ctx, vid))["facebook"][1] == "publicado"
+    finally:
+        await client.aclose()
+
+
+async def test_dry_run_reports_the_copy_as_sent(ctx):
+    video = ctx.data / "editados" / "1" / "final.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"final")
+    sent = []
+
+    async def on_sent(res):
+        sent.append(res)
+
+    async def progress(pct):
+        pass
+
+    res = await stage.DryRunUploader("youtube", ctx.data / "ensaio").upload(video, "T", "L", [], progress,
+                                                                            on_sent=on_sent)
+    assert sent == [res]
 
 
 # ---- arquivamento --------------------------------------------------------------

@@ -25,6 +25,7 @@ from canaldark.edit.render import probe
 from canaldark.models import Candidate, State
 from canaldark.pipeline import Pipeline, build_ctx, load_keys, save_key
 from canaldark.publish import stage as publish_stage
+from canaldark.publish.base import PublishResult
 from canaldark.publish.stage import DryRunUploader
 from canaldark.rules import SP
 
@@ -383,6 +384,105 @@ async def test_stop_cancels_a_worker_that_ignores_stop(ctx, monkeypatch):
     started = time.monotonic()
     await asyncio.wait_for(pipeline.stop(), 5)
     assert cancelled.is_set() and time.monotonic() - started < 2
+
+
+class NetworkShapes:
+    """Os dois jeitos de um envio de verdade estar no meio quando a plataforma para (nada sai da máquina):
+
+    - "thread", como o YouTube: o envio inteiro roda numa thread, que o cancel não para;
+    - "poll", como o Facebook e o TikTok: a rede já aceitou o vídeo (on_sent) e o envio está checando o status."""
+
+    def __init__(self, shape: str):
+        self.shape, self.posted, self.started = shape, [], False
+
+    async def upload(self, video, title, description, tags, on_progress, synthetic=False, *, on_sent=None):
+        self.started = True
+        if self.shape == "thread":
+            def send():
+                time.sleep(0.3)  # os bytes subindo
+                self.posted.append(video.name)  # o Short está no ar
+                return PublishResult(id_externo=f"yt{len(self.posted)}", url="https://youtube.com/shorts/x")
+            return await asyncio.to_thread(send)
+        self.posted.append(video.name)  # o finish voltou: o Reel está no ar
+        res = PublishResult(id_externo=f"fb{len(self.posted)}", url="https://www.facebook.com/reel/x")
+        if on_sent is not None:
+            await on_sent(res)
+        if len(self.posted) == 1:
+            await asyncio.sleep(30)  # a checagem do status, que a parada corta
+        return res
+
+
+@pytest.mark.parametrize("shape", ["thread", "poll"])
+async def test_a_stop_mid_upload_never_posts_the_video_twice(tmp_path, monkeypatch, fast, shape):
+    # R4.1: o André para a plataforma (Ctrl+C, launchd, reinstalar o serviço) no meio de um envio; na volta, o recover
+    # devolve o vídeo à fila, e ele não pode sair de novo na mesma rede
+    monkeypatch.setattr(pipeline_mod, "STOP_TIMEOUT", 0.1)
+    monkeypatch.setattr(publish_stage, "UPLOAD_GRACE", 1.0)
+    root = make_root(tmp_path)
+    yaml = root / "canais" / "teste.yaml"
+    yaml.write_text(yaml.read_text(encoding="utf-8").replace(
+        "contas: {youtube: teste, instagram: teste, facebook: teste, tiktok: teste}", "contas: {youtube: teste}"),
+        encoding="utf-8")
+    network = NetworkShapes(shape)
+
+    ctx = await build_ctx(root, dry_run=True)
+    try:
+        final = ctx.data / "editados" / "1" / "final.mp4"
+        final.parent.mkdir(parents=True)
+        final.write_bytes(b"x" * 1000)
+        vid = await insert_video(ctx.db, "teste", "https://youtu.be/a", "A", estado=State.editado, nota=20.0,
+                                 manchete="A", caminho_final=str(final))
+        ctx.get_uploader = lambda platform, account: network
+        pipeline = Pipeline(ctx)
+        await pipeline.start(capture=False)
+        assert await until(lambda: network.started)
+        await asyncio.wait_for(pipeline.stop(), 10)
+    finally:
+        await ctx.db.close()
+
+    ctx = await build_ctx(root, dry_run=True)  # a volta: o recover devolve o vídeo de publicando para editado
+    try:
+        ctx.get_uploader = lambda platform, account: network
+        pipeline = Pipeline(ctx)
+        try:
+            await pipeline.start(capture=False)
+            deadline = time.monotonic() + 10
+            while (await get_video(ctx.db, vid)).estado not in (State.publicado, State.arquivando, State.arquivado) \
+                    and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            estado = (await get_video(ctx.db, vid)).estado
+        finally:
+            await pipeline.stop()
+    finally:
+        await ctx.db.close()
+    assert estado in (State.publicado, State.arquivando, State.arquivado)
+    assert network.posted == ["final.mp4"]
+
+
+async def test_stop_waits_for_a_publish_now_under_way(ctx, monkeypatch):
+    # o "Publicar agora" roda fora da requisição: ao desligar, o uvicorn cancela a requisição, mas o stop() espera o
+    # envio terminar e ser gravado antes de o banco fechar
+    monkeypatch.setattr(pipeline_mod, "STOP_TIMEOUT", 0.1)
+    ctx.cfgs["teste"] = ctx.cfgs["teste"].model_copy(update={"contas": {"youtube": "teste"}})
+    network = NetworkShapes("thread")
+    ctx.get_uploader = lambda platform, account: network
+    final = ctx.data / "editados" / "1" / "final.mp4"
+    final.parent.mkdir(parents=True)
+    final.write_bytes(b"x")
+    vid = await insert_video(ctx.db, "teste", "https://youtu.be/a", "A", estado=State.editado, nota=1.0,
+                             manchete="A", caminho_final=str(final))
+    pipeline = Pipeline(ctx)
+    pipeline.pause(stage="publicacao")  # o trabalhador não pega o vídeo: só o botão
+    await pipeline.start(capture=False)
+    request = asyncio.create_task(pipeline.publish_now(vid))
+    try:
+        assert await until(lambda: network.started)
+        request.cancel()  # o uvicorn desistiu da requisição ao desligar
+    finally:
+        await asyncio.wait_for(pipeline.stop(), 10)
+    async with ctx.db.execute("SELECT plataforma, status FROM publicacoes WHERE video_id = ?", (vid,)) as cur:
+        assert [tuple(r) for r in await cur.fetchall()] == [("youtube", "publicado")]
+    assert network.posted == ["final.mp4"]
 
 
 async def test_crashed_worker_is_logged_and_restarted(ctx, monkeypatch):
