@@ -3,6 +3,7 @@ import asyncio
 import json
 import shutil
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +28,7 @@ from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, 
 from canaldark.pipeline import describe_pause
 from canaldark.publish import stage as publish_stage
 from canaldark.publish.base import account_status, reconnect_command
-from canaldark.publish.schedule import next_slot
+from canaldark.publish.schedule import queue_times
 from canaldark.rules import SP
 
 STATIC = Path(__file__).parent / "static"
@@ -114,7 +115,9 @@ def _with_caption(pub: dict, row: VideoRow, cfg: ChannelConfig | None) -> dict:
     return pub
 
 
-def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], slot: str | None) -> dict:
+def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], turn: datetime | str | None = None,
+         place: int | None = None) -> dict:
+    """`turn` is when the edited video goes out, or why it waits; `place` its position in the Publicação queue."""
     status = card_status(row, tab)
     cfg = ctx.cfgs.get(row.canal)
     return {
@@ -127,7 +130,9 @@ def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], slot: str | None) 
         "estilo": row.estilo, "pacote": row.pacote,
         "destinos": _destinations(row, cfg),
         "publicacoes": [_with_caption(p, row, cfg) for p in pubs],
-        "proximo_horario": slot,
+        "proximo_horario": turn.isoformat() if isinstance(turn, datetime) else None,
+        "espera": turn if isinstance(turn, str) else None,
+        "fila": place,
         **_media(ctx, row),
     }
 
@@ -145,22 +150,26 @@ async def _publications(ctx: Ctx, video_ids: list[int]) -> dict[int, list[dict]]
     return out
 
 
-async def cards(ctx: Ctx, rows: list[VideoRow], tab: str) -> list[dict]:
+async def _turns(ctx: Ctx, channels: list[str], is_paused: Callable[[str, str], bool]) -> dict[int, tuple]:
+    """Video id → (its turn from queue_times, its position in the queue of `channels` merged by time; the videos
+    that wait for a reason come after, channel by channel, in the worker's order)."""
+    now, order = _now(), list(ctx.cfgs)
+    keyed = {}
+    for rank, channel in enumerate(sorted(channels, key=order.index)):
+        for pos, (vid, turn) in enumerate((await queue_times(ctx, channel, now, is_paused)).items()):
+            keyed[vid] = turn, ((0, turn, rank, pos) if isinstance(turn, datetime) else (1, rank, pos))
+    ranked = sorted(keyed, key=lambda vid: keyed[vid][1])
+    return {vid: (keyed[vid][0], place) for place, vid in enumerate(ranked)}
+
+
+async def cards(ctx: Ctx, rows: list[VideoRow], tab: str, is_paused: Callable[[str, str], bool]) -> list[dict]:
+    """The cards of `rows`, in their order; in the Publicação tab an edited video also gets its turn in the queue."""
     pubs = await _publications(ctx, [r.id for r in rows])
-    now = _now()
-    stats: dict[str, tuple[int, datetime | None]] = {}
-    out = []
-    for row in rows:
-        cfg = ctx.cfgs.get(row.canal)
-        slot = None
-        if row.estado == S.editado and cfg is not None:
-            if row.canal not in stats:  # the same numbers the publish worker uses to pick the slot
-                stats[row.canal] = await publish_stage._channel_stats(ctx.db, row.canal, now)
-            count, last = stats[row.canal]
-            when = next_slot(cfg, now, count, row.nota >= publish_stage.URGENT_SCORE, last)
-            slot = when.isoformat() if when else None
-        out.append(card(ctx, row, tab, pubs.get(row.id, []), slot))
-    return out
+    turns: dict[int, tuple] = {}
+    if tab == "publicacao":
+        channels = {r.canal for r in rows if r.estado == S.editado and r.canal in ctx.cfgs}
+        turns = await _turns(ctx, list(channels), is_paused)
+    return [card(ctx, row, tab, pubs.get(row.id, []), *turns.get(row.id, ())) for row in rows]
 
 
 def _stage_of(row: VideoRow) -> str:
@@ -456,18 +465,30 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         if channel is not None:
             where += " AND canal = ?"
             params.append(channel)
+        queue: list[VideoRow] = []
+        if aba == "publicacao":  # the whole queue comes first, by publish time; the pages go through the rest by id
+            where += " AND estado != ?"
+            params.append(S.editado.value)
+            if before_id is None:
+                mine = [channel] if channel is not None else []
+                async with ctx.db.execute(f"SELECT * FROM videos WHERE estado = ?{' AND canal = ?' if mine else ''}",
+                                          (S.editado.value, *mine)) as cur:
+                    queue = [VideoRow(**dict(r)) for r in await cur.fetchall()]
         if before_id is not None:
             where += " AND id < ?"
             params.append(before_id)
         async with ctx.db.execute(f"SELECT * FROM videos WHERE {where} ORDER BY id DESC LIMIT ?",
                                   (*params, limit)) as cur:
             rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
-        return await cards(ctx, rows, aba)
+        listed = await cards(ctx, queue + rows, aba, pipeline.is_paused)
+        first = sorted(listed[:len(queue)], key=lambda c: (c["fila"] is None, c["fila"] or 0, -c["id"]))
+        return first + listed[len(queue):]
 
     @app.get("/api/videos/{video_id}")
     async def detail(video_id: int):
         row = await must_get(video_id)
-        (info,) = await cards(ctx, [row], _stage_of(row))
+        tab = "publicacao" if row.estado == S.editado else _stage_of(row)  # an edited video shows its turn
+        (info,) = await cards(ctx, [row], tab, pipeline.is_paused)
         return {**row.model_dump(mode="json"), **info}
 
     @app.post("/api/videos/{video_id}/retry")

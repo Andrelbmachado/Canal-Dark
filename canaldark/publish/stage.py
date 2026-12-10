@@ -361,6 +361,13 @@ async def _blocker(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, now: datetime,
 # ---- publishing -----------------------------------------------------------------
 
 
+async def queued(db, channel: str) -> list[VideoRow]:
+    """The channel's edited videos in the order claim_due takes them (the panel's queue walks the same list)."""
+    async with db.execute("SELECT * FROM videos WHERE canal = ? AND estado = ? ORDER BY nota DESC, id",
+                          (channel, State.editado.value)) as cur:
+        return [VideoRow(**dict(r)) for r in await cur.fetchall()]
+
+
 async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
     """The best edited video of a channel whose slot is due and that can go to at least one account now.
 
@@ -371,11 +378,8 @@ async def claim_due(ctx: Ctx, now: datetime) -> VideoRow | None:
         cfg = ctx.cfgs.get(channel)
         if cfg is None or not _publishable(cfg, now, is_connected):
             continue
-        async with ctx.db.execute("SELECT * FROM videos WHERE canal = ? AND estado = ? ORDER BY nota DESC, id",
-                                  (channel, State.editado.value)) as cur:
-            rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
         chosen = None
-        for row in rows:
+        for row in await queued(ctx.db, channel):
             if await _finish_only(ctx, row, cfg, is_connected, now):
                 claimed = await claim(ctx.db, State.editado, State.publicando, video_id=row.id)
                 if claimed is not None:

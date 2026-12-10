@@ -284,9 +284,11 @@ async function loadList(tab, { more = false } = {}) {
   try {
     const params = { aba: tab };
     if (channel()) params.channel = channel();
-    let limit = Math.min(100, Math.max(PAGE, L.cards.size));
-    if (more && L.cards.size) {
-      params.before_id = Math.min(...L.cards.keys());
+    // a fila da Publicação vem inteira na primeira página; o limite e as páginas seguintes contam só o resto
+    const paged = [...L.cards.entries()].filter(([, el]) => !queued(tab, el._c)).map(([id]) => id);
+    let limit = Math.min(100, Math.max(PAGE, paged.length));
+    if (more && paged.length) {
+      params.before_id = Math.min(...paged);
       limit = PAGE;
     }
     params.limit = limit;
@@ -295,7 +297,7 @@ async function loadList(tab, { more = false } = {}) {
       const seen = new Set(items.map((c) => c.id));
       for (const [id, el] of L.cards) if (!seen.has(id)) { dropCard(el); L.cards.delete(id); }
     }
-    L.done = items.length < limit;
+    L.done = items.filter((c) => !queued(tab, c)).length < limit;
     for (const c of items) {
       let el = L.cards.get(c.id);
       if (!el) { el = createCard(tab); L.cards.set(c.id, el); }
@@ -311,9 +313,17 @@ async function loadList(tab, { more = false } = {}) {
   }
 }
 
+// na Publicação, os vídeos editados são a fila: vêm antes, na ordem em que saem; o resto, do mais novo ao mais velho
+const queued = (tab, c) => tab === "publicacao" && c?.estado === "editado";
+
+function order(tab, [id, el]) {
+  return queued(tab, el._c) ? [0, el._c.fila ?? Infinity, -id] : [1, 0, -id];
+}
+
 function place(tab) {
   const L = lists[tab];
-  [...L.cards.entries()].sort((a, b) => b[0] - a[0]).forEach(([, el], i) => {
+  const before = (a, b) => { const x = order(tab, a), y = order(tab, b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
+  [...L.cards.entries()].sort(before).forEach(([, el], i) => {
     if (L.grid.children[i] !== el) L.grid.insertBefore(el, L.grid.children[i] || null);
   });
   L.empty.hidden = L.cards.size > 0;
@@ -586,6 +596,11 @@ function editControls(c) {
         onclick: (ev) => discard(c, ev.currentTarget) }, "Descartar") : null));
 }
 
+function turn(c) {  // quando o vídeo da fila sai, na conta do trabalhador da publicação, ou por que ele espera
+  return c.espera ? h("p", { class: "horario espera" }, "Sem horário: ", h("strong", { text: c.espera }))
+    : h("p", { class: "horario" }, "Próximo horário: ", h("strong", { text: fmtSlot(c.proximo_horario) }));
+}
+
 function publishControls(c) {
   const fixed = SENT.includes(c.estado);
   const grid = h("div", { class: "destinos" });
@@ -608,8 +623,7 @@ function publishControls(c) {
     grid.append(h("label", { class: "destino" }, h("span", { class: "rede", text: NET[p] }), select));
   }
   return h("div", { class: "controles-card" },
-    c.estado === "editado" ? h("p", { class: "horario" }, "Próximo horário: ",
-                               h("strong", { text: fmtSlot(c.proximo_horario) })) : null,
+    c.estado === "editado" ? turn(c) : null,
     grid,
     c.estado === "editado" ? h("button", { type: "button", class: "primario", onclick: (ev) => publishNow(c, ev) },
                                "Publicar agora") : null,
@@ -675,7 +689,7 @@ async function openDetail(id) {
   field(dl, "Estilo", styleOf(v.estilo)?.rotulo || v.estilo);
   field(dl, "Pacote", v.pacote);
   field(dl, "Destinos", v.destinos.map((d) => `${NET[d.plataforma]}: ${d.conta}`).join(", ") || "nenhuma rede");
-  if (v.estado === "editado") field(dl, "Próximo horário", fmtSlot(v.proximo_horario));
+  if (v.estado === "editado") field(dl, "Próximo horário", v.espera ? `sem horário: ${v.espera}` : fmtSlot(v.proximo_horario));
   field(dl, "Erro", v.erro);
   const buttons = h("div", { class: "botoes" });
   const after = async (ok) => { if (ok) $("#detalhe").close(); };

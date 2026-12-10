@@ -155,7 +155,7 @@ async def test_tabs_list_videos_by_state(ctx, client):
 
     assert ids(client, "captacao") == [no_drive, descoberto]
     assert ids(client, "edicao") == [editado, editando, pronto]
-    assert ids(client, "publicacao") == [arquivado, editado]
+    assert ids(client, "publicacao") == [editado, arquivado]  # a fila primeiro, na ordem de publicação (R5.2)
 
     first = card(client, "captacao", descoberto)
     assert {k: first[k] for k in ("canal", "titulo", "autor", "fonte", "autorizada", "tom", "nota", "estado",
@@ -356,6 +356,31 @@ async def test_publication_card_has_next_slot_links_and_caption(ctx, client, mon
     source = (await get_video(ctx.db, done)).url_origem
     assert pubs["tiktok"]["legenda"] == f"Olha isso\n\nCréditos: @GaiaMemes ({source})"
     assert pubs["youtube"].get("legenda") is None
+
+
+async def test_queue_cards_have_their_own_slot_in_publish_order(ctx, pipe, client, monkeypatch, cfg_factory):
+    """R5.2: cada vídeo da fila mostra o próprio horário, na ordem em que o trabalhador publica (nota maior antes);
+    com a Publicação do canal pausada, o card diz o motivo em vez de um horário."""
+    monkeypatch.setattr(webapp, "_now", lambda: datetime(2026, 12, 10, 8, 0, tzinfo=SP))
+    ctx.cfgs["teste"] = cfg_factory(horarios=["09:00"], max_por_dia=1)
+    low, high, mid = [await add(ctx.db, State.editado, nota=n) for n in (2.0, 9.0, 5.0)]
+    older, old = [await add(ctx.db, State.arquivado) for _ in range(2)]
+
+    listed = client.get("/api/videos", params={"aba": "publicacao"}).json()
+    assert [(c["id"], c["proximo_horario"]) for c in listed] == [
+        (high, "2026-12-10T09:00:00-03:00"), (mid, "2026-12-11T09:00:00-03:00"), (low, "2026-12-12T09:00:00-03:00"),
+        (old, None), (older, None)]
+    assert [(c["espera"], c["fila"]) for c in listed] == [(None, 0), (None, 1), (None, 2), (None, None), (None, None)]
+    assert client.get(f"/api/videos/{mid}").json()["proximo_horario"] == "2026-12-11T09:00:00-03:00"
+    # a fila vem inteira na primeira página; as páginas seguintes trazem só o resto, pelo id
+    assert ids(client, "publicacao", limit=1) == [high, mid, low, old]
+    assert ids(client, "publicacao", limit=1, before_id=old) == [older]
+
+    pipe.pause("teste", "publicacao")
+    listed = client.get("/api/videos", params={"aba": "publicacao"}).json()
+    assert [(c["id"], c["proximo_horario"], c["espera"]) for c in listed[:3]] == [
+        (high, None, "canal pausado na Publicação"), (mid, None, "canal pausado na Publicação"),
+        (low, None, "canal pausado na Publicação")]
 
 
 async def test_video_detail_has_row_and_publications(ctx, client):
