@@ -1,6 +1,6 @@
 # Faixa com o texto em cima; embaixo, a capa do vídeo captado e o clipe do Shrek (memes/shrek.mp4).
-# Sem o clipe, o estilo aparece como "falta o clipe": o sorteio automático pula este estilo, e um vídeo
-# em que este estilo foi escolhido à mão sai em faixa_cima, com um aviso no log.
+# Sem o clipe, o estilo aparece como "falta o clipe": no sorteio automático, o peso dele vai para o
+# faixa_cima, e um vídeo em que este estilo foi escolhido à mão sai em faixa_cima, com um aviso no log.
 rotulo: "Meme do Shrek"
 tipo: meme
 meme: shrek

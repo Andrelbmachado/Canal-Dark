@@ -21,11 +21,17 @@ DUPLA_BAR, BASE_TEXT_SIZE = 480, 44
 CARD_WIDTH, CARD_TOP = 960, 160
 BORRADO_BOX, BORRADO_TOP, BORRADO_STROKE = (1000, 360), 120, 6
 KARAOKE_MARGIN_V = 360
+# Sempre SDR BT.709 de 8 bits: sem as marcas explícitas, o FFmpeg copiaria as da fonte, e uma fonte HDR sairia
+# marcada como BT.2020/PQ (o player mostraria as faixas brancas no pico de brilho da tela).
 OUTPUT = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
+          "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
           "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart"]
+TONEMAP_FILTERS = ("zscale", "tonemap")  # o que converter HDR em SDR precisa do FFmpeg (o zscale vem no ffmpeg-full)
 # fundo borrado: o borrão é feito em 1/4 da resolução e ampliado (mesmo visual de um boxblur=30:5 em
 # 1080×1920, com uma fração do custo)
 _BLUR = f"scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:5,scale={W}:{H},setsar=1"
+_PRIMARIES = {"bt2020", "bt709", "smpte431", "smpte432"}  # os nomes que o ffprobe e o zscale usam igual
+_MATRICES = {"bt2020nc", "bt2020c", "bt709"}
 
 
 def available_styles(styles: dict[str, StylePreset], memes: dict[str, MemeTemplate],
@@ -45,13 +51,26 @@ def available_styles(styles: dict[str, StylePreset], memes: dict[str, MemeTempla
 
 
 def choose_style(weights: dict[str, float], recent: list[str], available: set[str], rng: random.Random) -> str:
-    """Sorteio pelos pesos entre os estilos disponíveis; nunca o mesmo estilo 3 vezes seguidas no canal."""
-    candidates = [name for name, weight in weights.items() if weight > 0 and name in available]
-    if len(recent) >= 2 and recent[0] == recent[1] and recent[0] in candidates and len(candidates) > 1:
-        candidates.remove(recent[0])
-    if not candidates:
+    """Sorteio pelos pesos; nunca o mesmo estilo 3 vezes seguidas no canal enquanto houver outro para pôr no lugar.
+
+    O peso de um estilo indisponível (um meme sem o clipe) vai para o FALLBACK_STYLE, o estilo em que o vídeo dele
+    sairia: sem os clipes, a tabela meme {comentario 0.4, meme_shrek 0.3, meme_dicaprio 0.3} vira {comentario 0.4,
+    faixa_cima 0.6}, e a regra das 3 vezes continua tendo dois candidatos. Um único candidato que já saiu 2 vezes
+    seguidas também dá lugar ao FALLBACK_STYLE."""
+    pool: dict[str, float] = {}
+    for name, weight in weights.items():
+        if weight > 0:
+            target = name if name in available else FALLBACK_STYLE  # o reserva sempre dá para fazer
+            pool[target] = pool.get(target, 0.0) + weight
+    if len(recent) >= 2 and recent[0] == recent[1] and recent[0] in pool:
+        if len(pool) > 1:
+            del pool[recent[0]]
+        elif recent[0] != FALLBACK_STYLE:
+            return FALLBACK_STYLE
+    if not pool:
         return FALLBACK_STYLE
-    return rng.choices(candidates, weights=[weights[c] for c in candidates])[0]
+    names = list(pool)
+    return rng.choices(names, weights=[pool[n] for n in names])[0]
 
 
 @dataclass
@@ -69,6 +88,7 @@ class StyleInputs:
     font: Path = FONT
     meme_info: MediaInfo | None = None  # duração e áudio do clipe do meme (o render dura o clipe)
     out: Path | None = None  # MP4 final; padrão work/final.mp4
+    tonemap: bool = False  # converte em SDR um vídeo HDR (só com os TONEMAP_FILTERS no FFmpeg)
 
 
 def top_bar_height(text: str, preset: StylePreset, font: Path = FONT) -> int:
@@ -106,30 +126,46 @@ def _duration(info: MediaInfo) -> float:
     return min(info.duration, MAX_SECONDS)
 
 
+def _to_sdr(info: MediaInfo) -> str:
+    """HDR (PQ ou HLG) → SDR BT.709 de 8 bits: lineariza, converte as primárias, comprime o brilho (hable) e volta
+    para BT.709. As marcas de entrada vêm do ffprobe, para não depender das que o decodificador põe nos quadros."""
+    primaries = info.color_primaries if info.color_primaries in _PRIMARIES else "bt2020"
+    matrix = info.color_space if info.color_space in _MATRICES else "bt2020nc"
+    return (f"zscale=tin={info.color_transfer}:pin={primaries}:min={matrix}:t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+
+
 class _Graph:
     """Monta as entradas e o filter_complex; `job()` fecha o áudio e as opções de saída."""
 
-    def __init__(self, duration: float):
+    def __init__(self, duration: float, tonemap: bool = False):
         self.duration = duration
         self.d = f"{duration:.3f}"
         self.args: list[str] = []
         self.filters: list[str] = []
         self.count = 0
+        self.tonemap = tonemap
+        self.hdr: dict[int, MediaInfo] = {}  # entrada → marcas de cor, para os vídeos HDR que vão virar SDR
 
     def _input(self, *opts) -> int:
         self.args += [str(o) for o in opts]
         self.count += 1
         return self.count - 1
 
-    def video(self, path: Path) -> int:
-        return self._input("-t", self.d, "-i", path)
+    def video(self, path: Path, info: MediaInfo | None = None) -> int:
+        idx = self._input("-t", self.d, "-i", path)
+        if self.tonemap and info is not None and info.hdr:
+            self.hdr[idx] = info
+        return idx
 
     def still(self, path: Path) -> int:
         return self._input("-loop", "1", "-t", self.d, "-i", path)
 
     def source(self, idx: int) -> str:
-        """O vídeo da entrada em 30 fps, com o último quadro congelado se ele acabar antes da duração."""
-        return f"[{idx}:v]fps={FPS},tpad=stop_mode=clone:stop_duration={self.d}"
+        """O vídeo da entrada em 30 fps (convertido em SDR, se for HDR), com o último quadro congelado se ele acabar
+        antes da duração."""
+        sdr = f",{_to_sdr(self.hdr[idx])}" if idx in self.hdr else ""
+        return f"[{idx}:v]fps={FPS}{sdr},tpad=stop_mode=clone:stop_duration={self.d}"
 
     def job(self, audio_from: int | None, out: Path) -> RenderJob:
         if audio_from is not None:
@@ -152,7 +188,7 @@ def _bar(preset: StylePreset, inp: StyleInputs, height: int, text: str, *, credi
 
 
 def _faixa_cima(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    src = g.video(inp.src)
+    src = g.video(inp.src, inp.info)
     h = top_bar_height(inp.text, preset, inp.font)
     bar = g.still(_save(_bar(preset, inp, h, inp.text, credit=inp.credit), inp.work / "faixa.png"))
     g.filters += [f"{g.source(src)},{_fill(W, H - h)},pad={W}:{H}:0:{h}[base]", f"[base][{bar}:v]overlay=0:0[v]"]
@@ -160,7 +196,7 @@ def _faixa_cima(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
 
 
 def _faixa_dupla(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    src = g.video(inp.src)
+    src = g.video(inp.src, inp.info)
     top = g.still(_save(_bar(preset, inp, DUPLA_BAR, inp.text), inp.work / "faixa.png"))
     bottom = g.still(_save(_bar(preset, inp, DUPLA_BAR, inp.texto_base, credit=inp.credit,
                                 size_range=(BASE_TEXT_SIZE, BASE_TEXT_SIZE)), inp.work / "rodape.png"))
@@ -170,7 +206,7 @@ def _faixa_dupla(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
 
 
 def _comentario(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    src = g.video(inp.src)
+    src = g.video(inp.src, inp.info)
     card, (hx, hy, hw, hh) = comment_card(inp.text, inp.credit, inp.font, width=CARD_WIDTH,
                                           video_size=(inp.info.width, inp.info.height))
     cx = (W - CARD_WIDTH) // 2
@@ -181,7 +217,7 @@ def _comentario(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
 
 
 def _borrado(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    src = g.video(inp.src)
+    src = g.video(inp.src, inp.info)
     txt = text_image(inp.text, inp.font, BORRADO_BOX, color=preset.cor_texto,
                      size_range=(preset.fonte_min, preset.fonte_max), align=preset.alinhamento,
                      stroke=BORRADO_STROKE, stroke_color="#000000")
@@ -194,7 +230,7 @@ def _borrado(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
 
 
 def _karaoke(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    src = g.video(inp.src)
+    src = g.video(inp.src, inp.info)
     h = top_bar_height(inp.text, preset, inp.font)
     bar = g.still(_save(_bar(preset, inp, h, inp.text, credit=inp.credit), inp.work / "faixa.png"))
     g.filters += [f"{g.source(src)},{_fill(W, H)}[base]"]
@@ -209,7 +245,7 @@ def _karaoke(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
 
 
 def _meme(preset: StylePreset, inp: StyleInputs, g: _Graph) -> int:
-    clip = g.video(inp.meme_clip)
+    clip = g.video(inp.meme_clip, inp.meme_info)
     capa = g.still(inp.capa)
     h = top_bar_height(inp.text, preset, inp.font)
     bar = g.still(_save(_bar(preset, inp, h, inp.text, credit=inp.credit), inp.work / "faixa.png"))
@@ -234,6 +270,6 @@ def prepare_job(preset: StylePreset, inp: StyleInputs) -> RenderJob:
     else:
         media = inp.info
     inp.work.mkdir(parents=True, exist_ok=True)
-    g = _Graph(_duration(media))
+    g = _Graph(_duration(media), tonemap=inp.tonemap)
     audio_from = _BUILDERS[preset.tipo](preset, inp, g)
     return g.job(audio_from if media.has_audio else None, inp.out or inp.work / "final.mp4")

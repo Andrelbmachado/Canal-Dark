@@ -14,9 +14,24 @@ PRIVACY = {"private": "privado", "unlisted": "não listado"}
 
 
 def authorize(account: str, client_secret: Path) -> None:
+    """Opens Google's consent screen in the browser and stores the token in the keyring. A consent that fails (the
+    user cancels, Google refuses) becomes a RuntimeError with a Portuguese message for the terminal."""
+    from google.auth.exceptions import GoogleAuthError
     from google_auth_oauthlib.flow import InstalledAppFlow
+    from oauthlib.oauth2.rfc6749.errors import AccessDeniedError, OAuth2Error
 
-    creds = InstalledAppFlow.from_client_secrets_file(str(client_secret), SCOPES).run_local_server(port=0)
+    try:
+        creds = InstalledAppFlow.from_client_secrets_file(str(client_secret), SCOPES).run_local_server(port=0)
+    except AccessDeniedError as e:  # "Cancelar" on the consent screen
+        raise RuntimeError("a autorização foi cancelada na tela do Google: rode o comando de novo e clique em "
+                           "Continuar") from e
+    except OAuth2Error as e:
+        raise RuntimeError(f"o Google recusou a autorização: {e.description or e.error}") from e
+    except GoogleAuthError as e:
+        raise RuntimeError(f"o Google recusou a autorização: {e}") from e
+    except Warning as e:  # oauthlib raises it when Google grants other scopes: the YouTube box was left unticked
+        raise RuntimeError("o Google não deu a permissão de enviar vídeos ao YouTube: rode o comando de novo e deixe "
+                           "a permissão do YouTube marcada na tela do Google") from e
     save_secret("youtube", account, json.loads(creds.to_json()))
 
 

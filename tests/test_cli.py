@@ -2,6 +2,7 @@
 import asyncio
 import fcntl
 import getpass
+import os
 import shutil
 import socket
 import sys
@@ -158,12 +159,66 @@ def test_run_port_flag_wins_over_platform_file(tmp_path, fake_web):
     assert not fake_web["pipeline"].ctx.dry_run
 
 
+def test_run_says_the_stop_can_wait_for_an_upload(tmp_path, fake_web, monkeypatch, capsys):
+    # a parada espera um envio em andamento terminar, com outro Ctrl+C ignorado: sem aviso, o terminal parece travado
+    import signal
+
+    from canaldark.pipeline import Pipeline
+
+    stop, seen = Pipeline.stop, []
+
+    async def stopping(self):
+        seen.append((capsys.readouterr().out, signal.getsignal(signal.SIGINT)))  # o terminal quando a parada começa
+        await stop(self)
+
+    monkeypatch.setattr(Pipeline, "stop", stopping)
+    root = make_root(tmp_path, free_port())
+    assert cli.main(["run", "--raiz", str(root)]) == 0
+    [(out, sigint)] = seen
+    assert out.startswith("Canal Dark rodando")
+    assert out.endswith("Parando a plataforma: se um vídeo estiver sendo enviado, espero até 2 min para o envio "
+                        "terminar.\n")
+    assert sigint is signal.SIG_IGN
+    (root / "canais" / "teste.yaml").unlink()
+    assert cli.main(["run", "--raiz", str(root)]) == 1
+    assert "Parando" not in capsys.readouterr().out  # nada ligou, nada a parar
+
+
 def test_run_without_ffmpeg_exits_1(tmp_path, fake_web, monkeypatch, capsys):
     root = make_root(tmp_path, free_port())
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
     assert cli.main(["run", "--raiz", str(root)]) == 1
     assert "brew install ffmpeg-full" in capsys.readouterr().err
     assert "config" not in fake_web and not (root / "dados").exists()
+
+
+@pytest.mark.parametrize("filters,warned", [({"overlay", "scale"}, True), ({"overlay", "scale", "ass"}, False)],
+                         ids=["sem-libass", "com-libass"])
+def test_run_warns_when_ffmpeg_has_no_libass(tmp_path, fake_web, monkeypatch, capsys, filters, warned):
+    """O `ffmpeg` do PATH sem a libass (o comum do Homebrew, fora do PATH do ffmpeg-full): o karaokê sai sem legenda,
+    e o `run` avisa logo na partida, com o remédio."""
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", frozenset(filters))
+    assert cli.main(["run", "--raiz", str(make_root(tmp_path, free_port())), "--ensaio"]) == 0
+    err = capsys.readouterr().err
+    assert ("aviso: o FFmpeg deste computador não tem a libass" in err) == warned
+    if warned:
+        assert "o karaokê sai sem legenda" in err and "ffmpeg-full" in err
+
+
+@pytest.mark.parametrize("filters,warned", [({"overlay", "ass"}, True), ({"overlay", "ass", "zscale"}, True),
+                                            ({"overlay", "ass", "zscale", "tonemap"}, False)],
+                         ids=["sem-nenhum", "sem-tonemap", "ffmpeg-full"])
+def test_run_warns_when_ffmpeg_cannot_convert_hdr(tmp_path, fake_web, monkeypatch, capsys, filters, warned):
+    from canaldark.edit import render
+
+    monkeypatch.setattr(render, "_filters", frozenset(filters))
+    assert cli.main(["run", "--raiz", str(make_root(tmp_path, free_port())), "--ensaio"]) == 0
+    err = capsys.readouterr().err
+    line = "aviso: o FFmpeg deste computador não tem os filtros zscale e tonemap: um vídeo HDR sai com as cores lavadas"
+    assert (line in err) == warned
+    assert "libass" not in err
 
 
 @pytest.mark.parametrize("drive,code", [("{tipo: rclone, remote: 'gdrive:'}", 1), ("{tipo: pasta}", 0)],
@@ -247,10 +302,12 @@ def test_auth_subcommands_exist():
     assert parse(["auth", "facebook", "politica", "--page-id", "123"]).page_id == "123"
     tk = parse(["auth", "tiktok", "politica", "--client-key", "K", "--client-secret", "S"])
     assert (tk.conta, tk.client_key, tk.client_secret, tk.porta_retorno) == ("politica", "K", "S", 8765)
+    # sem a opção, o client secret é pedido sem aparecer na tela (na linha de comando, ele iria para o histórico)
+    assert parse(["auth", "tiktok", "politica", "--client-key", "K"]).client_secret is None
     assert parse(["auth", "pexels"]).plataforma == "pexels"
     assert parse(["auth", "pixabay"]).plataforma == "pixabay"
     for incomplete in (["auth", "facebook", "politica"], ["auth", "instagram", "politica"],
-                       ["auth", "tiktok", "politica", "--client-key", "K"], ["auth", "twitter", "x"]):
+                       ["auth", "tiktok", "politica", "--client-secret", "S"], ["auth", "twitter", "x"]):
         with pytest.raises(SystemExit):
             parse(incomplete)
 
@@ -275,6 +332,25 @@ def test_auth_key_rejects_empty_input(monkeypatch, capsys, vault):
     assert capsys.readouterr().err and vault == {}
 
 
+def test_auth_drive_keeps_the_rclone_password_in_the_keyring(monkeypatch, capsys, vault):
+    # o rclone.conf criptografado com uma senha: ela fica só no chaveiro, e cada rclone a recebe no próprio ambiente
+    prompts = []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": prompts.append(prompt) or " senha com espaço ")
+    assert cli.main(["auth", "drive"]) == 0
+    assert prompts == ["Senha da configuração do rclone (não aparece na tela): "]
+    assert vault == {("canaldark", "rclone:senha"): " senha com espaço "}  # como foi digitada no `rclone config`
+    out = capsys.readouterr()
+    assert "senha com espaço" not in out.out + out.err and "chaveiro" in out.out
+    assert "RCLONE_CONFIG_PASS" not in os.environ
+
+
+def test_auth_drive_with_nothing_pasted_keeps_nothing(monkeypatch, capsys, vault):
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "   ")
+    assert cli.main(["auth", "drive"]) == 1
+    assert "erro: não consegui guardar a senha do rclone: nada foi colado" in capsys.readouterr().err
+    assert vault == {}
+
+
 def test_auth_tiktok_uses_the_callback_port(monkeypatch, capsys):
     calls = []
 
@@ -287,6 +363,28 @@ def test_auth_tiktok_uses_the_callback_port(monkeypatch, capsys):
     assert cli.main(argv) == 0
     assert calls == [("jogos", "K", "S", 9001)]
     assert "TikTok" in capsys.readouterr().out
+
+
+def test_auth_tiktok_asks_the_client_secret_with_getpass(monkeypatch, capsys):
+    # o client secret é um segredo: pedido sem aparecer na tela, ele não fica no histórico do terminal
+    calls, prompts = [], []
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": prompts.append(prompt) or "  segredo-do-app\n")
+    monkeypatch.setattr(tiktok, "authorize",
+                        lambda account, key, secret, *, port=8765, **k: calls.append((account, key, secret)) or "x")
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K"]) == 0
+    assert calls == [("jogos", "K", "segredo-do-app")]
+    assert prompts == ["Cole o client secret do TikTok (não aparece na tela): "]
+    assert "TikTok conectado: conta jogos" in capsys.readouterr().out
+    # a opção continua valendo para scripts, e aí nada é perguntado
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K", "--client-secret", "S"]) == 0
+    assert calls[-1] == ("jogos", "K", "S") and len(prompts) == 1
+
+
+def test_auth_tiktok_with_nothing_pasted_exits_1(monkeypatch, capsys):
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": "  ")
+    monkeypatch.setattr(tiktok, "authorize", lambda *a, **k: pytest.fail("não deveria abrir o navegador"))
+    assert cli.main(["auth", "tiktok", "jogos", "--client-key", "K"]) == 1
+    assert "não consegui conectar o TikTok (jogos): nada foi colado" in capsys.readouterr().err
 
 
 def test_auth_facebook_asks_the_user_token_with_getpass(monkeypatch, capsys):
@@ -339,6 +437,55 @@ def test_auth_youtube_needs_the_client_secret_file(tmp_path, monkeypatch, capsys
     secret.write_text("{}", encoding="utf-8")
     assert cli.main(["auth", "youtube", "a", "--segredo", str(secret)]) == 0
     assert calls == [("a", secret)]
+
+
+def _google_flow_fails(monkeypatch, error):
+    """A tela de consentimento do Google volta com `error` (sem abrir navegador nem sair para a rede)."""
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    class Flow:
+        def run_local_server(self, **kwargs):
+            raise error
+
+    monkeypatch.setattr(InstalledAppFlow, "from_client_secrets_file",
+                        classmethod(lambda cls, path, scopes, **kwargs: Flow()))
+
+
+@pytest.mark.parametrize("error,expected", [
+    ("cancelada", "a autorização foi cancelada na tela do Google: rode o comando de novo e clique em Continuar"),
+    ("estado", "o Google recusou a autorização: CSRF Warning! State not equal in request and response."),
+    ("token", "o Google recusou a autorização: invalid_grant: Bad Request"),
+    ("permissao", "o Google não deu a permissão de enviar vídeos ao YouTube: rode o comando de novo e deixe a "
+                  "permissão do YouTube marcada na tela do Google"),
+], ids=["cancelada", "estado", "token", "permissao"])
+def test_auth_youtube_refused_on_google_prints_portuguese(tmp_path, monkeypatch, capsys, vault, error, expected):
+    from google.auth.exceptions import RefreshError
+    from oauthlib.oauth2.rfc6749.errors import AccessDeniedError, MismatchingStateError
+
+    errors = {"cancelada": AccessDeniedError(description="The user denied the request"),
+              "estado": MismatchingStateError(), "token": RefreshError("invalid_grant: Bad Request"),
+              "permissao": Warning('Scope has changed from "youtube.upload" to "".')}
+    _google_flow_fails(monkeypatch, errors[error])
+    secret = tmp_path / "client_secret.json"
+    secret.write_text("{}", encoding="utf-8")
+    assert cli.main(["auth", "youtube", "teste", "--segredo", str(secret)]) == 1
+    out = capsys.readouterr()
+    assert out.err == f"erro: não consegui conectar o YouTube (teste): {expected}\n"
+    assert vault == {}  # nada foi guardado
+
+
+def test_auth_failure_from_oauth_libraries_never_escapes(tmp_path, monkeypatch, capsys):
+    # o mesmo erro, vindo de fora do authorize: o terminal mostra uma linha em português, não um traceback em inglês
+    from oauthlib.oauth2.rfc6749.errors import AccessDeniedError
+
+    def denied(account, secret):
+        raise AccessDeniedError(description="The user denied the request")
+
+    monkeypatch.setattr(youtube, "authorize", denied)
+    secret = tmp_path / "client_secret.json"
+    secret.write_text("{}", encoding="utf-8")
+    assert cli.main(["auth", "youtube", "teste", "--segredo", str(secret)]) == 1
+    assert capsys.readouterr().err.startswith("erro: não consegui conectar o YouTube (teste): ")
 
 
 # ---- servico ------------------------------------------------------------------------------

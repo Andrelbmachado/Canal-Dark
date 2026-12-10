@@ -62,6 +62,16 @@ def no_whisper(monkeypatch):
     monkeypatch.setattr(stage, "transcribe", unavailable)
 
 
+@pytest.fixture(autouse=True)
+def full_ffmpeg(monkeypatch):
+    """A etapa vê um FFmpeg com todos os filtros (como o ffmpeg-full), seja qual for o desta máquina; os testes do
+    FFmpeg sem a libass ou sem o zscale trocam isso."""
+    async def every(*names):
+        return True
+
+    monkeypatch.setattr(stage, "has_filters", every)
+
+
 @pytest.fixture
 def fast_render(monkeypatch):
     """Troca o FFmpeg do estilo por uma cópia da fonte: para testes da lógica da etapa, não do render."""
@@ -136,9 +146,28 @@ async def test_auto_style_never_repeats_three_times(ctx, clip, fast_render):
 
 
 async def test_meme_tone_uses_meme_table_and_skips_missing_clips(ctx, clip, fast_render):
-    row = await _editing(ctx, clip, tom="meme")
-    assert await edit_video(ctx, row, rng=random.Random(0)) == State.editado
-    assert (await get_video(ctx.db, row.id)).estilo == "comentario"  # os dois memes estão sem clipe
+    picks = set()
+    for seed in range(8):
+        row = await _editing(ctx, clip, tom="meme")
+        assert await edit_video(ctx, row, rng=random.Random(seed)) == State.editado
+        picks.add((await get_video(ctx.db, row.id)).estilo)
+    # os dois memes estão sem clipe: nunca saem, e o peso deles vai para o faixa_cima
+    assert picks == {"comentario", "faixa_cima"}
+
+
+async def test_meme_tone_without_clips_never_repeats_comentario_three_times(ctx, clip, cfg_factory, fast_render):
+    from canaldark.config import load_channels
+
+    real = load_channels(Path(__file__).resolve().parent.parent / "canais")["jogos"]
+    ctx.cfgs["teste"] = cfg_factory(estilos=real.estilos)  # a tabela meme de verdade, e memes/ sem os clipes
+    for n, ts in enumerate(("2026-10-17T10:00:00+00:00", "2026-10-17T11:00:00+00:00")):
+        await insert_video(ctx.db, "teste", f"https://youtu.be/coment{n}", "T", estado=State.editado,
+                           estilo="comentario", tom="meme", atualizado_em=ts)
+    for seed in range(8):
+        row = await _editing(ctx, clip, tom="meme")
+        assert await edit_video(ctx, row, rng=random.Random(seed)) == State.editado
+        assert (await get_video(ctx.db, row.id)).estilo == "faixa_cima"  # depois de dois comentario, o terceiro muda
+        await update_fields(ctx.db, row.id, estilo="comentario", atualizado_em="2026-10-17T09:00:00+00:00")
 
 
 async def test_fallback_headline_rotates_by_id(ctx, clip, fast_render):
@@ -193,6 +222,79 @@ async def test_karaoke_with_words_writes_captions(ctx, clip, monkeypatch, fast_r
     row = await _editing(ctx, clip, estilo="karaoke")
     assert await edit_video(ctx, row) == State.editado
     assert "PESSOAL" in (ctx.data / "editados" / str(row.id) / "legendas.ass").read_text(encoding="utf-8")
+
+
+async def test_karaoke_without_libass_renders_without_captions(ctx, clip, monkeypatch):
+    # o `ffmpeg` do PATH sem a libass (o comum do Homebrew): a legenda fica de fora, o vídeo sai e o log diz por quê,
+    # em vez de o FFmpeg falhar com "No such filter" e o vídeo ir para erro a cada nova tentativa
+    transcribed, jobs = [], []
+
+    async def words(path):
+        transcribed.append(path)
+        return Transcript("olá pessoal", [WordTiming("olá", 0.1, 0.5), WordTiming("pessoal", 0.5, 1.0)])
+
+    async def no_libass(*names):
+        return "ass" not in names
+
+    async def render(job, on_progress):
+        jobs.append(job)
+        job.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(clip / "fonte.mp4", job.out)
+        return job.out
+
+    monkeypatch.setattr(stage, "transcribe", words)
+    monkeypatch.setattr(stage, "has_filters", no_libass)
+    monkeypatch.setattr(stage, "run_ffmpeg", render)
+    row = await _editing(ctx, clip, estilo="karaoke")
+    sub = ctx.bus.subscribe()
+    assert await edit_video(ctx, row) == State.editado
+    assert (await get_video(ctx.db, row.id)).estilo == "karaoke"
+    assert transcribed == []  # sem a libass, nem transcreve: a transcrição seria trabalho jogado fora
+    assert not (ctx.data / "editados" / str(row.id) / "legendas.ass").exists()
+    (job,) = jobs
+    assert "ass=" not in job.cmd[job.cmd.index("-filter_complex") + 1]
+    logs = [e["data"] for e in _drain(sub) if e["type"] == "log"]
+    warning = next(log for log in logs if "libass" in log["msg"])
+    assert warning["level"] == "aviso" and "ffmpeg-full" in warning["msg"] and "sem legenda" in warning["msg"]
+
+
+@pytest.fixture(scope="module")
+def hdr_clip(tmp_path_factory):
+    """Uma fonte marcada como HDR (BT.2020/PQ), como um Short gravado em HDR no iPhone."""
+    d = tmp_path_factory.mktemp("hdr")
+    _ff("-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=2", "-f", "lavfi", "-i",
+        "sine=frequency=440:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-c:a", "aac", "-shortest",
+        d / "fonte.mp4")
+    return d
+
+
+@pytest.mark.parametrize("zscale", [True, False], ids=["ffmpeg-full", "sem-zscale"])
+async def test_hdr_source_is_converted_or_rendered_with_a_warning(ctx, hdr_clip, monkeypatch, zscale):
+    jobs = []
+
+    async def filters(*names):
+        return zscale or not {"zscale", "tonemap"} & set(names)
+
+    async def render(job, on_progress):
+        jobs.append(job)
+        job.out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(hdr_clip / "fonte.mp4", job.out)
+        return job.out
+
+    monkeypatch.setattr(stage, "has_filters", filters)
+    monkeypatch.setattr(stage, "run_ffmpeg", render)
+    row = await _editing(ctx, hdr_clip, estilo="faixa_cima")
+    sub = ctx.bus.subscribe()
+    assert await edit_video(ctx, row) == State.editado  # sem o zscale, sai assim mesmo: as cores ficam lavadas
+    (job,) = jobs
+    assert ("zscale=" in job.cmd[job.cmd.index("-filter_complex") + 1]) == zscale
+    assert job.cmd[job.cmd.index("-color_trc") + 1] == "bt709"
+    warned = [e["data"] for e in _drain(sub) if e["type"] == "log" and "HDR" in e["data"]["msg"]]
+    if zscale:
+        assert warned == []
+    else:
+        assert len(warned) == 1 and warned[0]["level"] == "aviso" and "ffmpeg-full" in warned[0]["msg"]
 
 
 async def test_render_failure_goes_to_erro_with_queue(ctx, clip, monkeypatch):

@@ -7,13 +7,16 @@ from canaldark.context import Ctx
 from canaldark.db import claim, recent_styles, transition, update_fields
 from canaldark.edit.cards import drawable
 from canaldark.edit.layout import FONT
-from canaldark.edit.render import RenderError, extract_frame, make_thumb, probe, run_ffmpeg
-from canaldark.edit.styles import FALLBACK_STYLE, StyleInputs, available_styles, choose_style, prepare_job
+from canaldark.edit.render import MediaInfo, RenderError, extract_frame, has_filters, make_thumb, probe, run_ffmpeg
+from canaldark.edit.styles import (FALLBACK_STYLE, TONEMAP_FILTERS, StyleInputs, available_styles, choose_style,
+                                   prepare_job)
 from canaldark.edit.transcribe import TranscribeUnavailable, transcribe
 from canaldark.manchete import headline_for
 from canaldark.models import ChannelConfig, State, StylePreset, VideoRow, WordTiming
 
 IDLE_SLEEP = 3
+NO_LIBASS = ("o FFmpeg deste computador não tem a libass; o karaokê sai sem legenda. Para ter a legenda, instale o "
+             "ffmpeg-full (veja o README)")
 # usado só se estilos/faixa_cima.yaml sumir: o estilo de reserva precisa existir sempre
 _FALLBACK_PRESET = StylePreset(nome=FALLBACK_STYLE, rotulo="Faixa em cima", tipo="faixa_cima", fonte_min=60,
                                fonte_max=72)
@@ -58,6 +61,9 @@ async def _pick_style(ctx: Ctx, row: VideoRow, cfg: ChannelConfig, rng: random.R
 
 
 async def _words(ctx: Ctx, row: VideoRow, src: Path) -> list[WordTiming]:
+    if not await has_filters("ass"):  # sem o filtro, o FFmpeg recusaria o render inteiro: nem transcreve
+        await ctx.bus.log("edicao", NO_LIBASS, "aviso", row.id)
+        return []
     try:
         return (await transcribe(src)).words
     except TranscribeUnavailable as e:
@@ -65,6 +71,19 @@ async def _words(ctx: Ctx, row: VideoRow, src: Path) -> list[WordTiming]:
     except Exception as e:
         await ctx.bus.log("edicao", f"não consegui transcrever ({e}); o karaokê sai sem legenda", "aviso", row.id)
     return []
+
+
+async def _tonemap(ctx: Ctx, row: VideoRow, media: MediaInfo, what: str) -> bool:
+    """Se o vídeo que o render usa (`what`) é HDR e vira SDR. Sem os filtros, ele sai assim mesmo, marcado como BT.709,
+    com as cores lavadas e um aviso no log."""
+    if not media.hdr:
+        return False
+    if await has_filters(*TONEMAP_FILTERS):
+        return True
+    await ctx.bus.log("edicao", f"{what} é HDR, e o FFmpeg deste computador não tem os filtros zscale e tonemap para "
+                                "convertê-lo; o vídeo sai com as cores lavadas. Instale o ffmpeg-full (veja o README)",
+                      "aviso", row.id)
+    return False
 
 
 async def edit_video(ctx: Ctx, row: VideoRow, *, rng: random.Random | None = None) -> State:
@@ -91,6 +110,10 @@ async def edit_video(ctx: Ctx, row: VideoRow, *, rng: random.Random | None = Non
             inp.meme_info = await probe(inp.meme_clip)
             capa = Path(row.caminho_capa) if row.caminho_capa else None
             inp.capa = capa if capa and capa.is_file() else await extract_frame(src, work / "capa.jpg")
+        if preset.tipo == "meme":  # o meme usa o vídeo do clipe; da fonte, só a capa
+            inp.tonemap = await _tonemap(ctx, row, inp.meme_info, f"o clipe memes/{inp.meme.clipe}")
+        else:
+            inp.tonemap = await _tonemap(ctx, row, inp.info, "a fonte")
         job = prepare_job(preset, inp)
 
         async def progress(pct: float) -> None:

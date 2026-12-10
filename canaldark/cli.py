@@ -16,7 +16,7 @@ from pathlib import Path
 import uvicorn
 
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok",
-         "pexels": "Pexels", "pixabay": "Pixabay"}
+         "pexels": "Pexels", "pixabay": "Pixabay", "drive": "rclone"}
 KEY_SERVICES = ("pexels", "pixabay")
 ACCOUNT_HELP = "nome da conta, igual ao usado em `contas:` no YAML do canal"
 
@@ -50,6 +50,10 @@ class _Server(uvicorn.Server):
 def _error(msg: str) -> int:
     print(f"erro: {msg}", file=sys.stderr)
     return 1
+
+
+def _warn(msg: str) -> None:
+    print(f"aviso: {msg}", file=sys.stderr, flush=True)
 
 
 def _port(text: str) -> int:
@@ -114,8 +118,17 @@ async def _run(args) -> int:
                           "(se ela é o serviço do Mac, rode `canaldark servico remover`)")
         if _port_busy(port):
             return _error(f"a porta {port} já está em uso: feche o programa que a usa ou escolha outra com --porta")
+        from canaldark.edit.render import has_filters
+        from canaldark.edit.styles import TONEMAP_FILTERS
         from canaldark.web.app import create_app
 
+        # o `ffmpeg` comum do Homebrew (por exemplo, num terminal sem o PATH do ffmpeg-full) vem sem os dois
+        if not await has_filters("ass"):
+            _warn("o FFmpeg deste computador não tem a libass: o karaokê sai sem legenda. Instale o ffmpeg-full "
+                  "(veja o README)")
+        if not await has_filters(*TONEMAP_FILTERS):
+            _warn("o FFmpeg deste computador não tem os filtros zscale e tonemap: um vídeo HDR sai com as cores "
+                  "lavadas. Instale o ffmpeg-full (veja o README)")
         pipeline = Pipeline(ctx)
         server = _Server(uvicorn.Config(create_app(pipeline, port), host="127.0.0.1", port=port,
                                         log_level="warning", timeout_graceful_shutdown=3))
@@ -124,8 +137,14 @@ async def _run(args) -> int:
         print(f"Canal Dark rodando: abra http://localhost:{port}{mode}", flush=True)
         await server.serve()
     finally:
-        with _signals(signal.SIG_IGN):  # a limpeza é curta e precisa fechar o banco: outro Ctrl+C espera por ela
+        # A parada não é curta: um envio em andamento termina antes (até UPLOAD_GRACE, veja publish_stage._shielded),
+        # e o banco precisa fechar. Outro Ctrl+C (ou SIGTERM) é ignorado até ela acabar, por isso o aviso no terminal.
+        with _signals(signal.SIG_IGN):
             if pipeline is not None:
+                from canaldark.publish.stage import UPLOAD_GRACE
+
+                print(f"Parando a plataforma: se um vídeo estiver sendo enviado, espero até "
+                      f"{max(1, round(UPLOAD_GRACE / 60))} min para o envio terminar.", flush=True)
                 await pipeline.stop()
             await ctx.db.close()
         if lock is not None:
@@ -140,15 +159,15 @@ def _cmd_run(args) -> int:
 # ---- auth -----------------------------------------------------------------------------------------
 
 
-def _secret(prompt: str) -> str:
-    """Lê um token ou uma chave sem mostrar na tela."""
+def _secret(prompt: str, *, strip: bool = True) -> str:
+    """Lê um token, uma chave ou uma senha sem mostrar na tela; `strip=False` guarda os espaços das pontas."""
     try:
-        value = getpass.getpass(prompt).strip()
+        value = getpass.getpass(prompt)
     except EOFError:
         value = ""
-    if not value:
+    if not value.strip():
         raise ValueError("nada foi colado")
-    return value
+    return value.strip() if strip else value
 
 
 def _auth_youtube(args) -> str:
@@ -180,7 +199,9 @@ def _auth_facebook(args) -> str:
 def _auth_tiktok(args) -> str:
     from canaldark.publish import tiktok
 
-    tiktok.authorize(args.conta, args.client_key, args.client_secret, port=args.porta_retorno)
+    # pedido sem aparecer na tela: na linha de comando, o segredo ficaria no histórico do terminal
+    client_secret = args.client_secret or _secret("Cole o client secret do TikTok (não aparece na tela): ")
+    tiktok.authorize(args.conta, args.client_key, client_secret, port=args.porta_retorno)
     return f"TikTok conectado: conta {args.conta}"
 
 
@@ -195,21 +216,38 @@ def _auth_key(args) -> str:
     return msg
 
 
+def _auth_drive(args) -> str:
+    from canaldark.drive import save_rclone_password
+
+    # como foi digitada no `rclone config`: o rclone não tira os espaços das pontas
+    save_rclone_password(_secret("Senha da configuração do rclone (não aparece na tela): ", strip=False))
+    return ("Senha do rclone guardada no chaveiro do sistema: a plataforma a passa só a cada rclone que roda, e o "
+            "rclone.conf criptografado abre sem pedir nada. Vale já na próxima chamada ao Drive.")
+
+
 AUTH = {"youtube": _auth_youtube, "instagram": _auth_instagram, "facebook": _auth_facebook, "tiktok": _auth_tiktok,
-        "pexels": _auth_key, "pixabay": _auth_key}
+        "pexels": _auth_key, "pixabay": _auth_key, "drive": _auth_drive}
 
 
 def _cmd_auth(args) -> int:
     import httpx
+    from google.auth.exceptions import GoogleAuthError
     from keyring.errors import KeyringError
+    from oauthlib.oauth2.rfc6749.errors import OAuth2Error
 
     from canaldark.publish.base import AuthExpired
 
     name = NAMES[args.plataforma]
     try:
         print(AUTH[args.plataforma](args))
-    except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError) as e:
-        what = f"guardar a chave do {name}" if args.plataforma in KEY_SERVICES else f"conectar o {name} ({args.conta})"
+    except (AuthExpired, RuntimeError, ValueError, OSError, httpx.HTTPError, KeyringError, GoogleAuthError,
+            OAuth2Error) as e:  # os dois últimos: do login do Google, quando escapam do youtube.authorize
+        if args.plataforma == "drive":
+            what = "guardar a senha do rclone"
+        elif args.plataforma in KEY_SERVICES:
+            what = f"guardar a chave do {name}"
+        else:
+            what = f"conectar o {name} ({args.conta})"
         return _error(f"não consegui {what}: {e}")
     return 0
 
@@ -304,7 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(handler=_cmd_run)
 
     auth = _command(sub, "auth", "conecta uma conta do YouTube, Instagram, Facebook ou TikTok, ou guarda a chave do "
-                                 "Pexels ou do Pixabay")
+                                 "Pexels ou do Pixabay ou a senha do rclone")
     nets = auth.add_subparsers(dest="plataforma", required=True, title="redes e chaves")
     yt = _command(nets, "youtube", "abre o navegador para autorizar o envio de vídeos ao YouTube")
     yt.add_argument("conta", help=ACCOUNT_HELP)
@@ -322,12 +360,16 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(retorno em http://localhost:N/callback)")
     tk.add_argument("conta", help=ACCOUNT_HELP)
     tk.add_argument("--client-key", required=True, metavar="K", help="client key do app no TikTok for Developers")
-    tk.add_argument("--client-secret", required=True, metavar="S", help="client secret do mesmo app")
+    tk.add_argument("--client-secret", metavar="S",
+                    help="client secret do mesmo app; sem a opção, ele é pedido sem aparecer na tela, o que evita "
+                         "deixá-lo no histórico do terminal")
     tk.add_argument("--porta-retorno", type=_port, default=8765, metavar="N",
                     help="porta do endereço de retorno registrado no app (padrão: 8765)")
     for service in KEY_SERVICES:
         _command(nets, service, f"guarda a chave da API do {NAMES[service]} no chaveiro do sistema "
                                 "(pedida sem aparecer na tela)")
+    _command(nets, "drive", "guarda no chaveiro do sistema a senha do rclone.conf criptografado (pedida sem aparecer "
+                            "na tela); a plataforma a passa só a cada rclone que roda")
     auth.set_defaults(handler=_cmd_auth)
 
     svc = _command(sub, "servico", "liga a plataforma junto com o Mac (LaunchAgent do macOS)")

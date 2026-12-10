@@ -14,7 +14,7 @@ Por padrão (`imagem_em: cima`), a capa fica em cima e o clipe embaixo. Com `ima
 ## Enquanto falta o clipe
 
 - O estilo aparece desabilitado no menu de estilo da aba Edição, com o motivo "falta o clipe memes/shrek.mp4" (ou memes/dicaprio.mp4).
-- O sorteio deixa o estilo de fora e usa os outros da tabela do canal. Nos canais `politica`, `tecnologia` e `jogos`, sem os dois clipes, todo vídeo de fonte com `tom: meme` sai em `comentario`.
+- O sorteio não escolhe o estilo: o peso dele passa para o `faixa_cima`, o estilo em que o vídeo sairia. Nos canais `politica`, `tecnologia` e `jogos`, sem os dois clipes, um vídeo de fonte com `tom: meme` sai em `comentario` (peso 0.4) ou em `faixa_cima` (0.3 + 0.3 = 0.6), e o mesmo estilo continua sem sair 3 vezes seguidas no canal.
 - Um vídeo que já estava marcado com o estilo (por exemplo, porque o clipe foi apagado depois) sai em `faixa_cima`, com um aviso no log.
 - Ao colocar o clipe, não precisa reiniciar: o próximo vídeo editado já pode usar o estilo. Se o menu do painel ainda mostrar o estilo desabilitado, recarregue a página.
 

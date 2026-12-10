@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 W, H, FPS = 1080, 1920, 30
+HDR_TRANSFERS = ("smpte2084", "arib-std-b67")  # PQ (o HDR10) e HLG (o dos vídeos HDR de iPhone)
 
 
 class RenderError(Exception):
@@ -18,6 +19,14 @@ class MediaInfo:
     height: int
     duration: float
     has_audio: bool
+    # as marcas de cor do vídeo, com os nomes do ffprobe ("" quando a fonte não diz)
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+
+    @property
+    def hdr(self) -> bool:
+        return self.color_transfer in HDR_TRANSFERS
 
 
 @dataclass
@@ -29,6 +38,41 @@ class RenderJob:
 
 def _tail(err: bytes, n: int) -> str:
     return err.decode(errors="replace").strip()[-n:]
+
+
+_filters: frozenset[str] | None = None  # os filtros deste FFmpeg, depois da primeira leitura que deu certo
+
+
+def _filter_names(listing: str) -> frozenset[str]:
+    """Os nomes da lista do `ffmpeg -filters`, cujas linhas são como " ... ass   V->V   Render ASS subtitles…"."""
+    return frozenset(parts[1] for parts in map(str.split, listing.splitlines())
+                     if len(parts) >= 3 and "->" in parts[2])
+
+
+async def ffmpeg_filters() -> frozenset[str] | None:
+    """Os filtros do `ffmpeg` do PATH, lidos uma vez só e guardados; None quando não deu para ler (nada fica guardado,
+    e a próxima chamada tenta de novo)."""
+    global _filters
+    if _filters is None:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-filters", stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await proc.communicate()
+        except OSError:
+            return None
+        names = _filter_names(out.decode(errors="replace"))
+        if proc.returncode != 0 or not names:
+            return None
+        _filters = names
+    return _filters
+
+
+async def has_filters(*names: str) -> bool:
+    """Se o FFmpeg tem todos esses filtros (o `ass` da libass, o `zscale` da zimg…). Sem conseguir ler a lista, supõe
+    que sim: o render tenta como antes, e um filtro que falte aparece no erro dele."""
+    found = await ffmpeg_filters()
+    return found is None or set(names) <= found
 
 
 async def probe(path: Path) -> MediaInfo:
@@ -48,7 +92,8 @@ async def probe(path: Path) -> MediaInfo:
     if rot in (90, 270):
         w, h = h, w
     return MediaInfo(w, h, float(data.get("format", {}).get("duration", 0) or 0),
-                     any(s.get("codec_type") == "audio" for s in streams))
+                     any(s.get("codec_type") == "audio" for s in streams), v.get("color_transfer", ""),
+                     v.get("color_primaries", ""), v.get("color_space", ""))
 
 
 async def run_ffmpeg(job: RenderJob, on_progress: Callable[[float], Awaitable[None]]) -> Path:
