@@ -198,6 +198,101 @@ def test_repo_platform_styles_memes():
         "shrek": ("shrek", "shrek.mp4", "cima"), "dicaprio": ("dicaprio", "dicaprio.mp4", "cima")}
 
 
+def test_misspelled_channel_key_is_refused_naming_file_and_key(tmp_path):
+    """R4.3: uma chave escrita errado não carrega mais calada com o valor padrão (a revisão que o André pediu)."""
+    d = write_channel(tmp_path, "jogos.yaml", revisar_antes_publicar=True)
+    with pytest.raises(ValueError) as e:
+        load_channels(d)
+    assert str(e.value) == ("jogos.yaml: revisar_antes_publicar: chave desconhecida (confira se o nome está escrito "
+                            "certo)")
+    d = write_channel(tmp_path, "jogos.yaml", palavras_proibida=["leak"], revisar_antes_publicar=True)
+    with pytest.raises(ValueError) as e:
+        load_channels(d)
+    assert str(e.value) == ("jogos.yaml: palavras_proibida: chave desconhecida (confira se o nome está escrito certo); "
+                            "revisar_antes_publicar: chave desconhecida (confira se o nome está escrito certo)")
+
+
+def test_zero_pack_and_misspelled_drive_key_are_refused(tmp_path):
+    f = tmp_path / "plataforma.yaml"
+    f.write_text("pacote: 0\n", encoding="utf-8")
+    with pytest.raises(ValueError) as e:
+        load_platform(f)
+    assert str(e.value) == "plataforma.yaml: pacote: precisa ser no mínimo 1 (está 0)"
+    f.write_text("drive:\n  manter_original: true\n", encoding="utf-8")
+    with pytest.raises(ValueError) as e:
+        load_platform(f)
+    assert str(e.value) == ("plataforma.yaml: drive.manter_original: chave desconhecida (confira se o nome está "
+                            "escrito certo)")
+    f.write_text("drive: {tipo: ftp}\n", encoding="utf-8")
+    with pytest.raises(ValueError) as e:
+        load_platform(f)
+    assert str(e.value) == "plataforma.yaml: drive.tipo: valor inválido (use 'pasta' ou 'rclone')"
+
+
+@pytest.mark.parametrize("over, key", [
+    ({"intervalo_captacao_min": 0}, "intervalo_captacao_min: precisa ser no mínimo 1"),
+    ({"captar_por_dia": 0}, "captar_por_dia: precisa ser no mínimo 1"),
+    ({"estoque_max": -1}, "estoque_max: precisa ser no mínimo 1"),
+    ({"max_por_dia": 0}, "max_por_dia: precisa ser no mínimo 1"),
+    ({"horarios": []}, "horarios: precisa de pelo menos 1 item"),
+    ({"fontes": [{"tipo": "youtube_busca", "busca": "gatos", "tons": "meme"}]},
+     "fontes, item 1, tons: chave desconhecida"),
+    ({"fontes": [{"tipo": "youtube_busca", "busca": "gatos"}, {"tipo": "pexels"}]},
+     "fontes, item 2: fonte pexels precisa do campo 'busca'"),
+])
+def test_channel_ranges_and_source_keys(tmp_path, over, key):
+    with pytest.raises(ValueError) as e:
+        load_channels(write_channel(tmp_path, "x.yaml", **over))
+    assert str(e.value).startswith(f"x.yaml: {key}")
+
+
+@pytest.mark.parametrize("text, key", [
+    ("porta: 0\n", "porta: precisa ser no mínimo 1"),
+    ("porta: 70000\n", "porta: precisa ser no máximo 65535"),
+    ("pacote: -2\n", "pacote: precisa ser no mínimo 1"),
+    ("drive: {limite_uso: 0}\n", "drive.limite_uso: precisa ser maior que 0"),
+    ("drive: {limite_uso: 1.5}\n", "drive.limite_uso: precisa ser no máximo 1"),
+    ("porta: oito\n", "porta: precisa ser um número inteiro"),
+    ("tendencia_geo: US\n", "tendencia_geo: chave desconhecida"),
+])
+def test_platform_ranges(tmp_path, text, key):
+    f = tmp_path / "plataforma.yaml"
+    f.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as e:
+        load_platform(f)
+    assert str(e.value).startswith(f"plataforma.yaml: {key}")
+
+
+def test_platform_range_edges_load(tmp_path):
+    f = tmp_path / "plataforma.yaml"
+    f.write_text("porta: 65535\npacote: 1\ndrive: {limite_uso: 1}\n", encoding="utf-8")
+    p = load_platform(f)
+    assert (p.porta, p.pacote, p.drive.limite_uso) == (65535, 1, 1.0)
+
+
+def test_misspelled_style_and_meme_keys_are_refused(tmp_path):
+    styles, memes = tmp_path / "estilos", tmp_path / "memes"
+    styles.mkdir()
+    memes.mkdir()
+    (styles / "faixa.yaml").write_text("rotulo: Faixa\ntipo: faixa_cima\ncor_fundo: '#000000'\n", encoding="utf-8")
+    (memes / "gato.yaml").write_text("clipe: gato.mp4\nimagem: baixo\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"^faixa\.yaml: cor_fundo: chave desconhecida"):
+        load_styles(styles)
+    with pytest.raises(ValueError, match=r"^gato\.yaml: imagem: chave desconhecida"):
+        load_memes(memes)
+
+
+def test_every_config_yaml_in_the_repository_loads_under_the_strict_rules():
+    """Todo YAML do repositório é lido por um carregador, e todos passam nas chaves e faixas novas."""
+    loaded = {"plataforma.yaml"} if load_platform(ROOT / "plataforma.yaml") else set()
+    for folder, load in (("canais", load_channels), ("estilos", load_styles), ("memes", load_memes)):
+        assert load(ROOT / folder)
+        loaded |= {f"{folder}/{p.name}" for p in (ROOT / folder).glob("*.yaml")}
+    found = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*.y*ml")
+             if not any(part.startswith(".") for part in p.relative_to(ROOT).parts)}
+    assert found == loaded
+
+
 def test_meme_style_requires_meme_name(tmp_path):
     with pytest.raises(ValidationError):
         StylePreset(nome="m", rotulo="M", tipo="meme")

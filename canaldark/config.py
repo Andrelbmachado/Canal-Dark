@@ -21,11 +21,58 @@ def _read(path: Path):
         raise ValueError(f"{path.name}: YAML inválido: {e}") from e
 
 
+def _where(loc: tuple) -> str:
+    """A chave do erro como o André a vê no YAML: "drive.limite_uso", "fontes, item 2, tom"."""
+    parts: list[str] = []
+    for key in loc:
+        if isinstance(key, int):
+            parts.append(f"item {key + 1}")
+        elif parts and not parts[-1].startswith("item "):
+            parts[-1] += f".{key}"
+        else:
+            parts.append(str(key))
+    return ", ".join(parts)
+
+
+def _problem(err: dict) -> str:
+    """Um erro do pydantic em português (ele os escreve em inglês), com o valor que estava lá quando ajuda."""
+    kind, info, value = err.get("type", ""), err.get("ctx") or {}, err.get("input")
+    if kind == "extra_forbidden":
+        return "chave desconhecida (confira se o nome está escrito certo)"
+    if kind == "missing":
+        return "campo obrigatório"
+    if kind == "value_error" and "error" in info:  # os nossos validadores já falam português
+        return str(info["error"])
+    if kind == "literal_error":
+        return f"valor inválido (use {info.get('expected', '')})".replace(" or ", " ou ")
+    limits = {"greater_than_equal": ("no mínimo", "ge"), "greater_than": ("maior que", "gt"),
+              "less_than_equal": ("no máximo", "le"), "less_than": ("menor que", "lt")}
+    if kind in limits:
+        words, bound = limits[kind]
+        return f"precisa ser {words} {info.get(bound)} (está {value})"
+    if kind == "too_short":
+        return f"precisa de pelo menos {info.get('min_length')} item"
+    if kind.startswith("int"):
+        return "precisa ser um número inteiro"
+    if kind.startswith("float"):
+        return "precisa ser um número"
+    if kind.startswith("bool"):
+        return "precisa ser true ou false"
+    if kind.startswith("string"):
+        return "precisa ser texto"
+    if kind == "list_type":
+        return "precisa ser uma lista"
+    if kind in ("dict_type", "model_type", "model_attributes_type"):
+        return "precisa ser um bloco de chaves (chave: valor)"
+    return "valor inválido"
+
+
 def _validate(model: type[BaseModel], data, path: Path):
     try:
         return model.model_validate(data)
     except ValidationError as e:
-        raise ValueError(f"{path.name}: {e}") from e
+        problems = [f"{_where(err['loc'])}: {_problem(err)}" if err["loc"] else _problem(err) for err in e.errors()]
+        raise ValueError(f"{path.name}: {'; '.join(problems)}") from e
 
 
 def _load_channel(path: Path) -> ChannelConfig:

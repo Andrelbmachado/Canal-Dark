@@ -207,11 +207,13 @@ button.chip { cursor: pointer; }
 .controles-card select, .controles-card input { width: 100%; min-width: 0; }
 .texto-form { display: flex; gap: 6px; min-width: 0; }
 .texto-form input { flex: 1; }
+.texto-form input.sujo { border-color: var(--amarelo); }  /* texto digitado e ainda não salvo */
 .texto-form button { flex: none; }
 .botoes { display: flex; flex-wrap: wrap; gap: 6px; }
 .botoes button { flex: 1 1 auto; }
 .horario { margin: 0; font-size: 13px; color: var(--suave); }
 .horario strong { color: var(--texto); }
+.horario.espera strong { color: var(--amarelo); font-weight: 600; }
 .destinos { display: grid; gap: 6px; }
 .destino { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px; font-size: 12px; color: var(--suave); }
 .destino select { min-height: 30px; padding: 3px 22px 3px 8px; font-size: 13px; }

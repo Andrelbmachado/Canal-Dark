@@ -211,6 +211,8 @@ async def test_full_cycle_in_ensaio(tmp_path, monkeypatch, fast, clip):
     # pacote 2 assim que o 1 termina (com um giro curto, o estado final do plano duraria só até o giro seguinte).
     ctx = await build_ctx(root, dry_run=True)
     pipeline = Pipeline(ctx, pack_every=600)
+    assert pipeline.is_paused("teste", "edicao")  # a pausa sobrevive ao reinício (R4.2): o André a tira
+    pipeline.resume(stage="edicao")
     try:
         try:
             await pipeline.start()
@@ -316,6 +318,97 @@ async def test_pause_until_is_sao_paulo_time_and_expires(ctx):
 async def test_pause_rejects_unknown_stage(ctx):
     with pytest.raises(ValueError):
         Pipeline(ctx).pause(stage="edição")
+
+
+async def logged(db) -> list[tuple[str, str]]:
+    """(nível, mensagem) de cada linha do log, na ordem."""
+    async with db.execute("SELECT dados FROM eventos WHERE tipo = 'log' ORDER BY id") as cur:
+        return [(d["level"], d["msg"]) for d in (json.loads(r["dados"]) for r in await cur.fetchall())]
+
+
+async def test_pauses_survive_a_restart(tmp_path, fast):
+    # R4.2: o André pausa a Publicação e a plataforma reinicia (o kickstart -k depois de editar um YAML, o Mac que
+    # reiniciou, o launchd religando depois de uma queda): o vídeo que ele segurou não pode sair na volta
+    root = make_root(tmp_path)
+    later = datetime.now(SP).replace(microsecond=0) + timedelta(hours=2)
+    ctx = await build_ctx(root, dry_run=True)
+    try:
+        final = ctx.data / "editados" / "1" / "1.mp4"
+        final.parent.mkdir(parents=True)
+        final.write_bytes(b"x" * 1000)
+        vid = await insert_video(ctx.db, "teste", "https://youtu.be/a", "A", estado=State.editado, nota=20.0,
+                                 manchete="A", caminho_final=str(final))
+        pipeline = Pipeline(ctx)
+        pipeline.pause(stage="publicacao")
+        pipeline.pause("teste", "edicao", until=later)
+        pipeline.pause("teste", "captacao", until=datetime.now(SP) + timedelta(seconds=0.2))  # vence desligada
+        await pipeline.start(capture=False)
+        await pipeline.stop()
+    finally:
+        await ctx.db.close()
+    await asyncio.sleep(0.3)
+
+    ctx = await build_ctx(root, dry_run=True)  # a volta
+    try:
+        pipeline = Pipeline(ctx)
+        assert pipeline.is_paused("teste", "publicacao")
+        assert pipeline.paused == {(None, "publicacao"): None, ("teste", "edicao"): later}
+        await pipeline.start(capture=False)
+        try:
+            await asyncio.sleep(0.5)  # umas 10 voltas do trabalhador de publicação
+            assert (await get_video(ctx.db, vid)).estado == State.editado
+        finally:
+            await pipeline.stop()
+        logs = await logged(ctx.db)
+    finally:
+        await ctx.db.close()
+    kept = [msg for level, msg in logs if "mantida(s) da última vez" in msg]
+    assert kept == [f"2 pausa(s) mantida(s) da última vez: a publicação em todos os canais; a edição de teste "
+                    f"até {later:%d/%m %H:%M}"]
+
+
+async def test_resume_and_expired_pauses_are_saved_too(ctx):
+    pipeline = Pipeline(ctx)
+    pipeline.pause("teste", "publicacao")
+    pipeline.pause(stage="edicao", until=datetime.now(SP) + timedelta(seconds=0.1))
+    pipeline.resume("teste", "publicacao")
+    assert set(Pipeline(ctx).paused) == {(None, "edicao")}  # o que outra plataforma acharia ao ligar
+    await asyncio.sleep(0.15)
+    assert not pipeline.is_paused("teste", "edicao")  # venceu: sai da lista e do arquivo
+    assert Pipeline(ctx).paused == {}
+    pipeline.pause()
+    pipeline.resume()
+    assert Pipeline(ctx).paused == {}
+    saved = json.loads((ctx.data / "pausas.json").read_text(encoding="utf-8"))
+    assert saved == [] and not list(ctx.data.glob("*.tmp"))
+
+
+async def test_a_pause_it_cannot_save_still_holds_and_says_why(ctx):
+    ctx.root.joinpath("dados").write_text("um arquivo no lugar da pasta", encoding="utf-8")
+    pipeline = Pipeline(ctx)
+    problem = pipeline.pause(stage="publicacao")
+    assert pipeline.is_paused("teste", "publicacao")  # vale até a plataforma reiniciar
+    assert problem.startswith("não consegui gravar dados/pausas.json") and "reiniciar" in problem
+    assert pipeline.resume() == problem  # o resume devolve o mesmo aviso
+    ctx.root.joinpath("dados").unlink()
+    assert pipeline.pause(stage="edicao") is None
+
+
+async def test_a_pause_file_it_cannot_read_starts_without_pauses_and_says_so(ctx, monkeypatch):
+    fake_workers(monkeypatch, [])
+    ctx.data.mkdir(parents=True, exist_ok=True)
+    (ctx.data / "pausas.json").write_text("[{quebrado", encoding="utf-8")
+    pipeline = Pipeline(ctx)
+    assert pipeline.paused == {}
+    await pipeline.start(capture=False)
+    await pipeline.stop()
+    assert any(level == "aviso" and "dados/pausas.json" in msg for level, msg in await logged(ctx.db))
+
+    # um canal que saiu de canais/ leva a pausa junto; uma linha estranha é ignorada com aviso
+    (ctx.data / "pausas.json").write_text(json.dumps([
+        {"canal": "sumiu", "etapa": None, "ate": None}, {"canal": None, "etapa": "edição", "ate": None},
+        {"canal": "teste", "etapa": "edicao", "ate": None}]), encoding="utf-8")
+    assert Pipeline(ctx).paused == {("teste", "edicao"): None}
 
 
 # ---- trabalhadores ------------------------------------------------------------------------

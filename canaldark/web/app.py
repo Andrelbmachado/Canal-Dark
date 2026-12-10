@@ -3,6 +3,7 @@ import asyncio
 import json
 import shutil
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
@@ -15,25 +16,24 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from canaldark.capture.stage import STOCK_STATES
+from canaldark.capture.stage import stock_count
 from canaldark.capture.trends import cached_terms
 from canaldark.config import replace_sources
 from canaldark.context import Ctx
-from canaldark.db import TAB_OF_QUEUE, TAB_STATES, WORKING, InvalidTransition, count_states, get_video, transition, \
-    update_fields
+from canaldark.db import TAB_OF_QUEUE, TAB_STATES, WORKING, InvalidTransition, get_video, transition, update_fields
 from canaldark.drive import CAPTADOS, pasta
 from canaldark.edit.layout import FONT
 from canaldark.edit.styles import available_styles
 from canaldark.models import PLATFORMS, ChannelConfig, Destination, SourceSpec, State, Tone, VideoRow
+from canaldark.pipeline import describe_pause
 from canaldark.publish import stage as publish_stage
 from canaldark.publish.base import account_status, reconnect_command
-from canaldark.publish.schedule import next_slot
+from canaldark.publish.schedule import queue_times
 from canaldark.rules import SP
 
 STATIC = Path(__file__).parent / "static"
 TABS = ("captacao", "edicao", "publicacao")
 Tab = Literal["captacao", "edicao", "publicacao"]
-STAGE_LABEL = {"captacao": "captação", "edicao": "edição", "publicacao": "publicação"}
 NO_CACHE = {"Cache-Control": "no-cache"}  # on the Mac the browser kept serving stale panel files
 DRIVE_TIMEOUT = 2.0  # /api/state never waits longer than this for the Drive usage
 DRIVE_CACHE_SECONDS = 60.0
@@ -115,7 +115,9 @@ def _with_caption(pub: dict, row: VideoRow, cfg: ChannelConfig | None) -> dict:
     return pub
 
 
-def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], slot: str | None) -> dict:
+def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], turn: datetime | str | None = None,
+         place: int | None = None) -> dict:
+    """`turn` is when the edited video goes out, or why it waits; `place` its position in the Publicação queue."""
     status = card_status(row, tab)
     cfg = ctx.cfgs.get(row.canal)
     return {
@@ -128,7 +130,9 @@ def card(ctx: Ctx, row: VideoRow, tab: str, pubs: list[dict], slot: str | None) 
         "estilo": row.estilo, "pacote": row.pacote,
         "destinos": _destinations(row, cfg),
         "publicacoes": [_with_caption(p, row, cfg) for p in pubs],
-        "proximo_horario": slot,
+        "proximo_horario": turn.isoformat() if isinstance(turn, datetime) else None,
+        "espera": turn if isinstance(turn, str) else None,
+        "fila": place,
         **_media(ctx, row),
     }
 
@@ -146,22 +150,26 @@ async def _publications(ctx: Ctx, video_ids: list[int]) -> dict[int, list[dict]]
     return out
 
 
-async def cards(ctx: Ctx, rows: list[VideoRow], tab: str) -> list[dict]:
+async def _turns(ctx: Ctx, channels: list[str], is_paused: Callable[[str, str], bool]) -> dict[int, tuple]:
+    """Video id → (its turn from queue_times, its position in the queue of `channels` merged by time; the videos
+    that wait for a reason come after, channel by channel, in the worker's order)."""
+    now, order = _now(), list(ctx.cfgs)
+    keyed = {}
+    for rank, channel in enumerate(sorted(channels, key=order.index)):
+        for pos, (vid, turn) in enumerate((await queue_times(ctx, channel, now, is_paused)).items()):
+            keyed[vid] = turn, ((0, turn, rank, pos) if isinstance(turn, datetime) else (1, rank, pos))
+    ranked = sorted(keyed, key=lambda vid: keyed[vid][1])
+    return {vid: (keyed[vid][0], place) for place, vid in enumerate(ranked)}
+
+
+async def cards(ctx: Ctx, rows: list[VideoRow], tab: str, is_paused: Callable[[str, str], bool]) -> list[dict]:
+    """The cards of `rows`, in their order; in the Publicação tab an edited video also gets its turn in the queue."""
     pubs = await _publications(ctx, [r.id for r in rows])
-    now = _now()
-    stats: dict[str, tuple[int, datetime | None]] = {}
-    out = []
-    for row in rows:
-        cfg = ctx.cfgs.get(row.canal)
-        slot = None
-        if row.estado == S.editado and cfg is not None:
-            if row.canal not in stats:  # the same numbers the publish worker uses to pick the slot
-                stats[row.canal] = await publish_stage._channel_stats(ctx.db, row.canal, now)
-            count, last = stats[row.canal]
-            when = next_slot(cfg, now, count, row.nota >= publish_stage.URGENT_SCORE, last)
-            slot = when.isoformat() if when else None
-        out.append(card(ctx, row, tab, pubs.get(row.id, []), slot))
-    return out
+    turns: dict[int, tuple] = {}
+    if tab == "publicacao":
+        channels = {r.canal for r in rows if r.estado == S.editado and r.canal in ctx.cfgs}
+        turns = await _turns(ctx, list(channels), is_paused)
+    return [card(ctx, row, tab, pubs.get(row.id, []), *turns.get(row.id, ())) for row in rows]
 
 
 def _stage_of(row: VideoRow) -> str:
@@ -273,6 +281,8 @@ def _validation_message(errors: list[dict]) -> str:
     kind, info = err.get("type", ""), err.get("ctx") or {}
     if kind == "missing":
         msg = "campo obrigatório"
+    elif kind == "extra_forbidden":  # the source models refuse unknown keys, like the YAML they are written to
+        msg = "campo desconhecido"
     elif kind == "value_error" and "error" in info:  # our own validators already speak Portuguese
         msg = str(info["error"])
     elif kind == "literal_error":
@@ -298,16 +308,6 @@ def _validation_message(errors: list[dict]) -> str:
     else:
         msg = "valor inválido"
     return f"{where}: {msg}" if where else msg
-
-
-def _scope(channel: str | None, stage: str | None) -> str:
-    if channel and stage:
-        return f"a {STAGE_LABEL[stage]} de {channel}"
-    if channel:
-        return f"o canal {channel}"
-    if stage:
-        return f"a {STAGE_LABEL[stage]} em todos os canais"
-    return "tudo"
 
 
 def _source_dict(index: int, spec: SourceSpec) -> dict:
@@ -437,7 +437,7 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         now = _now()
         pauses = [{"channel": c, "stage": s, "until": u.isoformat() if u else None}
                   for (c, s), u in list(pipeline.paused.items()) if u is None or u > now]
-        stock = {channel: {"atual": await count_states(ctx.db, channel, STOCK_STATES), "max": cfg.estoque_max}
+        stock = {channel: {"atual": await stock_count(ctx.db, channel), "max": cfg.estoque_max}
                  for channel, cfg in ctx.cfgs.items()}
         return {
             "canais": [{"id": channel, "nome": cfg.nome, "texto_base": cfg.texto_base}
@@ -467,18 +467,30 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         if channel is not None:
             where += " AND canal = ?"
             params.append(channel)
+        queue: list[VideoRow] = []
+        if aba == "publicacao":  # the whole queue comes first, by publish time; the pages go through the rest by id
+            where += " AND estado != ?"
+            params.append(S.editado.value)
+            if before_id is None:
+                mine = [channel] if channel is not None else []
+                async with ctx.db.execute(f"SELECT * FROM videos WHERE estado = ?{' AND canal = ?' if mine else ''}",
+                                          (S.editado.value, *mine)) as cur:
+                    queue = [VideoRow(**dict(r)) for r in await cur.fetchall()]
         if before_id is not None:
             where += " AND id < ?"
             params.append(before_id)
         async with ctx.db.execute(f"SELECT * FROM videos WHERE {where} ORDER BY id DESC LIMIT ?",
                                   (*params, limit)) as cur:
             rows = [VideoRow(**dict(r)) for r in await cur.fetchall()]
-        return await cards(ctx, rows, aba)
+        listed = await cards(ctx, queue + rows, aba, pipeline.is_paused)
+        first = sorted(listed[:len(queue)], key=lambda c: (c["fila"] is None, c["fila"] or 0, -c["id"]))
+        return first + listed[len(queue):]
 
     @app.get("/api/videos/{video_id}")
     async def detail(video_id: int):
         row = await must_get(video_id)
-        (info,) = await cards(ctx, [row], _stage_of(row))
+        tab = "publicacao" if row.estado == S.editado else _stage_of(row)  # an edited video shows its turn
+        (info,) = await cards(ctx, [row], tab, pipeline.is_paused)
         return {**row.model_dump(mode="json"), **info}
 
     @app.post("/api/videos/{video_id}/retry")
@@ -669,6 +681,14 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         return [{"nome": name, "rotulo": preset.rotulo, "tipo": preset.tipo, "disponivel": reasons.get(name) is None,
                  "motivo": reasons.get(name)} for name, preset in ctx.styles.items()]
 
+    def account_state(pair: tuple[str, str], stored: str) -> str:
+        """What the Contas board says: expired first, then what the keyring holds."""
+        if pair in ctx.paused_accounts:
+            return "expirada"
+        if stored == "conectada":
+            return "conectada"
+        return "ensaio" if ctx.dry_run else "falta"  # in a dry run a missing token still "publishes" to dados/ensaio
+
     @app.get("/api/accounts")
     async def accounts():
         pairs: list[tuple[str, str]] = []  # every (network, account) of the channels, first seen first
@@ -679,15 +699,23 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         keyring = await asyncio.to_thread(lambda: {pair: account_status(*pair) for pair in pairs})
         out: dict[str, list[dict]] = {p: [] for p in PLATFORMS}
         for platform, account in pairs:
-            if (platform, account) in ctx.paused_accounts:
-                status = "expirada"
-            elif keyring[(platform, account)] == "conectada":
-                status = "conectada"
-            else:  # in a dry run an account without a token still "publishes" to dados/ensaio
-                status = "ensaio" if ctx.dry_run else "falta"
-            out[platform].append({"conta": account, "status": status,
+            pair = (platform, account)
+            out[platform].append({"conta": account, "status": account_state(pair, keyring[pair]),
                                   "comando": reconnect_command(platform, account)})
         return out
+
+    @app.post("/api/accounts/{platform}/{account}/retry")
+    async def retry_account(platform: str, account: str):
+        """The account's "Tentar de novo", after `canaldark auth`: it leaves the expired list and its rest after a
+        network limit, and the next publication tries it. No pause is lifted."""
+        pair = (platform, account)
+        if not any(cfg.contas.get(platform) == account for cfg in ctx.cfgs.values()):
+            raise HTTPException(404, "conta não encontrada")
+        ctx.paused_accounts.discard(pair)
+        ctx.cooldown.pop(pair, None)
+        name = publish_stage.NAMES.get(platform, platform)
+        await ctx.bus.log("sistema", f"{name} ({account}): a conta volta a ser tentada")
+        return {"ok": True, "status": account_state(pair, await asyncio.to_thread(account_status, platform, account))}
 
     # ---- pause, resume ------------------------------------------------------------------------
 
@@ -698,22 +726,20 @@ def create_app(pipeline, port: int = 8001) -> FastAPI:
         until = None
         if body.until is not None:  # a time without timezone means São Paulo time
             until = body.until.replace(tzinfo=SP) if body.until.tzinfo is None else body.until.astimezone(SP)
-        pipeline.pause(body.channel, body.stage, until)
-        await ctx.bus.log("sistema", f"pausado: {_scope(body.channel, body.stage)}"
-                                     + (f" até {until:%d/%m %H:%M}" if until else ""))
+        problem = pipeline.pause(body.channel, body.stage, until)
+        await ctx.bus.log("sistema", f"pausado: {describe_pause(body.channel, body.stage, until)}")
+        if problem:  # a pausa vale, mas não foi gravada para depois de um reinício
+            await ctx.bus.log("sistema", problem, "aviso")
         return {"ok": True}
 
     @app.post("/api/resume")
     async def resume(body: PauseBody):
         if body.channel is not None:
             must_channel(body.channel)
-        pipeline.resume(body.channel, body.stage)
-        msg = f"retomado: {_scope(body.channel, body.stage)}"
-        if body.channel is None and body.stage is None and ctx.paused_accounts:
-            names = ", ".join(f"{p}:{a}" for p, a in sorted(ctx.paused_accounts))
-            ctx.paused_accounts.clear()  # "Retomar tudo" also tries the accounts whose token had expired
-            msg += f"; as contas {names} voltam a ser tentadas"
-        await ctx.bus.log("sistema", msg)
+        problem = pipeline.resume(body.channel, body.stage)  # pauses only: an expired account has its own retry
+        await ctx.bus.log("sistema", f"retomado: {describe_pause(body.channel, body.stage)}")
+        if problem:
+            await ctx.bus.log("sistema", problem, "aviso")
         return {"ok": True}
 
     # ---- files ------------------------------------------------------------------------------

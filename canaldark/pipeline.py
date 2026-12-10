@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -24,6 +25,8 @@ from canaldark.publish.base import SERVICE
 from canaldark.rules import SP
 
 STAGES = ("captacao", "edicao", "publicacao")
+STAGE_LABEL = {"captacao": "captação", "edicao": "edição", "publicacao": "publicação"}
+PAUSES_FILE = "pausas.json"  # em dados/: as pausas valem também depois de a plataforma reiniciar
 CONCURRENCY = {"download": 2, "drive_upload": 1, "pack_download": 1, "edit": 1, "publish": 1, "archive": 1}
 LABELS = {"download": "download", "drive_upload": "envio ao Drive", "pack_download": "descida do Drive",
           "edit": "edição", "publish": "publicação", "archive": "arquivamento"}
@@ -87,6 +90,41 @@ async def build_ctx(root: Path, *, dry_run: bool) -> Ctx:
     return ctx
 
 
+# ---- pausas gravadas --------------------------------------------------------------------------
+
+PauseKey = tuple[str | None, str | None]
+
+
+def describe_pause(channel: str | None, stage: str | None, until: datetime | None = None) -> str:
+    """A pausa como o painel e o log a escrevem: "a publicação de jogos até 12/12 18:30"."""
+    if channel and stage:
+        what = f"a {STAGE_LABEL[stage]} de {channel}"
+    elif channel:
+        what = f"o canal {channel}"
+    elif stage:
+        what = f"a {STAGE_LABEL[stage]} em todos os canais"
+    else:
+        what = "tudo"
+    return what + (f" até {until.astimezone(SP):%d/%m %H:%M}" if until else "")
+
+
+def _pause_entry(item, channels) -> tuple[PauseKey, datetime | None] | None:
+    """Uma linha de dados/pausas.json; ValueError quando ela não faz sentido."""
+    if not isinstance(item, dict):
+        raise ValueError(item)
+    channel, stage, until = item.get("canal"), item.get("etapa"), item.get("ate")
+    if not (channel is None or isinstance(channel, str)) or not (stage is None or stage in STAGES):
+        raise ValueError(item)
+    if channel is not None and channel not in channels:
+        return None  # o canal saiu de canais/: a pausa sai junto
+    if until is not None:
+        until = datetime.fromisoformat(until)  # ValueError/TypeError para uma data estranha
+        if until.tzinfo is None:
+            raise ValueError(item)
+        until = until.astimezone(SP)
+    return (channel, stage), until
+
+
 # ---- pipeline -------------------------------------------------------------------------------
 
 
@@ -94,8 +132,13 @@ class Pipeline:
     def __init__(self, ctx: Ctx, *, pack_every: float = PACK_EVERY):
         self.ctx = ctx
         self.pack_every = pack_every
-        # (canal ou None = todos, etapa ou None = todas) → até quando (com fuso), ou None = até retomar
-        self.paused: dict[tuple[str | None, str | None], datetime | None] = {}
+        # (canal ou None = todos, etapa ou None = todas) → até quando (com fuso), ou None = até retomar.
+        # Gravadas em dados/pausas.json: um reinício (launchd, kickstart -k, o Mac religando) não as tira.
+        self.paused: dict[PauseKey, datetime | None] = {}
+        self._loaded: list[PauseKey] = []  # as pausas que vieram do arquivo, para o log do start()
+        self._load_problem: str | None = None  # o arquivo não pôde ser lido (o start() avisa no log)
+        self._save_problem: str | None = None  # a última gravação falhou (o pause() e o resume() devolvem isso)
+        self._load_pauses()
         self._tasks: list[asyncio.Task] = []
         self._jobs: set[asyncio.Task] = set()  # os "Publicar agora" em andamento: o stop() espera por eles também
         self._capture_locks: dict[str, asyncio.Lock] = {}
@@ -103,31 +146,86 @@ class Pipeline:
 
     # ---- pausa ----------------------------------------------------------------------------
 
+    @property
+    def _pauses_file(self) -> Path:
+        return self.ctx.data / PAUSES_FILE
+
+    def _load_pauses(self) -> None:
+        """Lê dados/pausas.json; deixa de fora as pausas que venceram com a plataforma desligada."""
+        try:
+            items = json.loads(self._pauses_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            self._load_problem = f"não consegui ler dados/{PAUSES_FILE} ({e}); a plataforma começa sem pausas"
+            return
+        if not isinstance(items, list):
+            self._load_problem = f"dados/{PAUSES_FILE} não tem uma lista de pausas; a plataforma começa sem pausas"
+            return
+        now, odd = datetime.now(SP), 0
+        for item in items:
+            try:
+                entry = _pause_entry(item, self.ctx.cfgs)
+            except (ValueError, TypeError):
+                odd += 1
+                continue
+            if entry is not None and (entry[1] is None or entry[1] > now):
+                self.paused[entry[0]] = entry[1]
+        self._loaded = list(self.paused)
+        if odd:
+            self._load_problem = f"ignorei {odd} pausa(s) que não entendi em dados/{PAUSES_FILE}"
+
+    def _save_pauses(self) -> None:
+        """Grava as pausas num arquivo temporário e troca de uma vez (os.replace): nunca fica um arquivo pela metade.
+
+        Sem conseguir gravar, a pausa vale assim mesmo, até a plataforma reiniciar."""
+        items = [{"canal": channel, "etapa": stage, "ate": until.isoformat() if until else None}
+                 for (channel, stage), until in self.paused.items()]
+        path = self._pauses_file
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            self._save_problem = f"não consegui gravar dados/{PAUSES_FILE} ({e}): as pausas valem até a plataforma " \
+                                 "reiniciar"
+        else:
+            self._save_problem = None
+
     @staticmethod
     def _check_stage(stage: str | None) -> None:
         if stage is not None and stage not in STAGES:
             raise ValueError(f"etapa desconhecida: {stage!r} (use captacao, edicao ou publicacao)")
 
-    def pause(self, channel: str | None = None, stage: str | None = None, until: datetime | None = None) -> None:
-        """Pausa o canal (None = todos) na etapa (None = todas); `until` sem fuso é horário de São Paulo."""
+    def pause(self, channel: str | None = None, stage: str | None = None, until: datetime | None = None) -> str | None:
+        """Pausa o canal (None = todos) na etapa (None = todas); `until` sem fuso é horário de São Paulo.
+
+        Devolve None, ou o aviso (em português) quando a pausa não pôde ser gravada para depois de um reinício."""
         self._check_stage(stage)
         if until is not None and until.tzinfo is None:
             until = until.replace(tzinfo=SP)
         self.paused[(channel, stage)] = until
+        self._save_pauses()
+        return self._save_problem
 
-    def resume(self, channel: str | None = None, stage: str | None = None) -> None:
-        """Sem argumentos tira todas as pausas; com eles, só a pausa exata (canal, etapa)."""
+    def resume(self, channel: str | None = None, stage: str | None = None) -> str | None:
+        """Sem argumentos tira todas as pausas; com eles, só a pausa exata (canal, etapa). Devolve o que o pause()."""
         self._check_stage(stage)
         if channel is None and stage is None:
             self.paused.clear()
         else:
             self.paused.pop((channel, stage), None)
+        self._save_pauses()
+        return self._save_problem
 
     def _drop_expired(self) -> None:
         now = datetime.now(SP)
-        for key, until in list(self.paused.items()):
-            if until is not None and until <= now:
-                del self.paused[key]
+        expired = [key for key, until in self.paused.items() if until is not None and until <= now]
+        for key in expired:
+            del self.paused[key]
+        if expired:
+            self._save_pauses()
 
     def is_paused(self, channel: str, stage: str) -> bool:
         self._drop_expired()
@@ -183,6 +281,7 @@ class Pipeline:
         recovered = await recover(self.ctx.db)  # antes dos trabalhadores, para nenhum pegar um vídeo no meio da volta
         if recovered:
             await self._log("sistema", f"{recovered} vídeo(s) voltaram para a fila depois de uma parada")
+        await self._log_kept_pauses()
         self.ctx.stop.clear()
         if capture:
             for channel in self.ctx.cfgs:
@@ -212,6 +311,17 @@ class Pipeline:
         await asyncio.gather(*tasks, return_exceptions=True)
         if started:
             await self._log("sistema", "plataforma parada")
+
+    async def _log_kept_pauses(self) -> None:
+        """Diz, uma vez, quais pausas vieram de dados/pausas.json (e se o arquivo não pôde ser lido)."""
+        if self._load_problem:
+            await self._log("sistema", self._load_problem, "aviso")
+        self._drop_expired()
+        kept = [key for key in self._loaded if key in self.paused]
+        self._loaded, self._load_problem = [], None
+        if kept:
+            what = "; ".join(describe_pause(c, s, self.paused[(c, s)]) for c, s in kept)
+            await self._log("sistema", f"{len(kept)} pausa(s) mantida(s) da última vez: {what}")
 
     def _spawn(self, label: str, work: Callable[[], Awaitable[None]]) -> None:
         self._tasks.append(asyncio.create_task(self._keep_running(label, work), name=f"canaldark: {label}"))

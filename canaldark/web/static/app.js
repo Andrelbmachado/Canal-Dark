@@ -20,8 +20,8 @@ const SOURCE_KIND = {  // completa o rótulo da fonte ("busca: gta 6", "Pexels: 
   instagram_perfil: "perfil do Instagram", pexels: "", pixabay: "",
 };
 const URL_SOURCES = ["youtube_canal", "tiktok_perfil", "instagram_perfil"];
-const ACCOUNT = { conectada: "conectada", falta: "falta conectar", expirada: "expirada: conecte de novo",
-                  ensaio: "só ensaio (falta conectar)" };
+const ACCOUNT = { conectada: "conectada", falta: "falta conectar",
+                  expirada: "expirada: rode o comando e clique em Tentar de novo", ensaio: "só ensaio (falta conectar)" };
 const WORKING = ["baixando", "enviando", "descendo", "editando", "publicando", "arquivando"];
 const LOCKED = [...WORKING, "publicado", "arquivado", "descartado"];  // estilo e texto não mudam mais
 const SENT = ["publicando", "publicado", "arquivando", "arquivado", "descartado"];  // destinos não mudam mais
@@ -284,9 +284,11 @@ async function loadList(tab, { more = false } = {}) {
   try {
     const params = { aba: tab };
     if (channel()) params.channel = channel();
-    let limit = Math.min(100, Math.max(PAGE, L.cards.size));
-    if (more && L.cards.size) {
-      params.before_id = Math.min(...L.cards.keys());
+    // a fila da Publicação vem inteira na primeira página; o limite e as páginas seguintes contam só o resto
+    const paged = [...L.cards.entries()].filter(([, el]) => !queued(tab, el._c)).map(([id]) => id);
+    let limit = Math.min(100, Math.max(PAGE, paged.length));
+    if (more && paged.length) {
+      params.before_id = Math.min(...paged);
       limit = PAGE;
     }
     params.limit = limit;
@@ -295,7 +297,7 @@ async function loadList(tab, { more = false } = {}) {
       const seen = new Set(items.map((c) => c.id));
       for (const [id, el] of L.cards) if (!seen.has(id)) { dropCard(el); L.cards.delete(id); }
     }
-    L.done = items.length < limit;
+    L.done = items.filter((c) => !queued(tab, c)).length < limit;
     for (const c of items) {
       let el = L.cards.get(c.id);
       if (!el) { el = createCard(tab); L.cards.set(c.id, el); }
@@ -311,9 +313,17 @@ async function loadList(tab, { more = false } = {}) {
   }
 }
 
+// na Publicação, os vídeos editados são a fila: vêm antes, na ordem em que saem; o resto, do mais novo ao mais velho
+const queued = (tab, c) => tab === "publicacao" && c?.estado === "editado";
+
+function order(tab, [id, el]) {
+  return queued(tab, el._c) ? [0, el._c.fila ?? Infinity, -id] : [1, 0, -id];
+}
+
 function place(tab) {
   const L = lists[tab];
-  [...L.cards.entries()].sort((a, b) => b[0] - a[0]).forEach(([, el], i) => {
+  const before = (a, b) => { const x = order(tab, a), y = order(tab, b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };
+  [...L.cards.entries()].sort(before).forEach(([, el], i) => {
     if (L.grid.children[i] !== el) L.grid.insertBefore(el, L.grid.children[i] || null);
   });
   L.empty.hidden = L.cards.size > 0;
@@ -392,6 +402,10 @@ function createCard(tab) {
   const el = h("article", { class: "card" }, frame, info);
   el._tab = tab;
   el._refs = { frame, media, selo, tag, fill, info };
+  // a atualização que esperou uma lista de escolha fechar entra quando o foco sai do card
+  info.addEventListener("focusout", (ev) => {
+    if (!info.contains(ev.relatedTarget)) setTimeout(() => { if (el._c && el.isConnected) showCard(el, el._c); });
+  });
   const open = () => openDetail(el._c.id);
   frame.addEventListener("click", open);
   frame.addEventListener("keydown", (ev) => {
@@ -428,13 +442,41 @@ function updateCard(el, c) {
   const key = JSON.stringify([c, app.version, app.state.canais.length]);
   if (el._key !== key && !busy(r.info)) {
     el._key = key;
+    const typed = draft(r.info);
     renderInfo(r.info, c, el._tab);
+    if (typed) keepDraft(r.info, typed, c);
   }
 }
 
-function busy(info) {  // não refaz os controles enquanto alguém digita ou escolhe
+function busy(info) {  // não refaz os controles com uma lista de escolha aberta: ela fecharia na mão de quem escolhe
   const active = document.activeElement;
-  return (info.contains(active) && active.matches("input, select")) || !!$("input.sujo", info);
+  return info.contains(active) && active.matches("select");
+}
+
+// o servidor junta os espaços ao salvar: "a  b " é o mesmo texto que "a b"
+const words = (text) => (text || "").split(/\s+/).filter(Boolean).join(" ");
+const sameText = (a, b) => words(a) === words(b);
+
+function draft(info) {  // o texto da faixa digitado e não salvo, e o cursor: passam para os controles refeitos
+  const input = $("input.texto", info);
+  if (!input) return null;
+  const focused = document.activeElement === input;
+  const dirty = input.classList.contains("sujo");
+  if (!focused && !dirty) return null;
+  return { value: dirty ? input.value : null, focused, start: input.selectionStart, end: input.selectionEnd };
+}
+
+function keepDraft(info, typed, c) {
+  const input = $("input.texto", info);
+  if (!input) return;
+  if (typed.value !== null) {  // sem nada digitado, vale o texto salvo, que pode ter mudado
+    input.value = typed.value;
+    input.classList.toggle("sujo", !sameText(typed.value, c.manchete));
+  }
+  if (typed.focused && !input.disabled) {
+    input.focus();
+    input.setSelectionRange(typed.start, typed.end);
+  }
 }
 
 function renderPreview(box, c) {
@@ -566,7 +608,7 @@ function editControls(c) {
   const input = h("input", { class: "texto", type: "text", maxlength: "120", value: c.manchete || "",
                              placeholder: "Texto da faixa (automático)", "aria-label": "Texto da faixa",
                              disabled: locked });
-  input.addEventListener("input", () => input.classList.add("sujo"));
+  input.addEventListener("input", () => input.classList.toggle("sujo", !sameText(input.value, c.manchete)));
   const form = h("form", { class: "texto-form" }, input, h("button", { type: "submit", disabled: locked }, "Salvar"));
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -578,12 +620,29 @@ function editControls(c) {
   return h("div", { class: "controles-card" }, select, form,
     h("div", { class: "botoes" },
       canRedo(c) ? h("button", { type: "button", title: "Refaz o vídeo com o estilo e o texto atuais",
-        onclick: (ev) => act(ev.currentTarget, `/api/videos/${c.id}/style`, { estilo: c.estilo }, "Vai ser refeito") },
-        "Refazer") : null,
+        onclick: (ev) => redo(c, input, ev.currentTarget) }, "Refazer") : null,
       c.estado === "revisar" ? h("button", { type: "button", class: "primario",
         onclick: (ev) => act(ev.currentTarget, `/api/videos/${c.id}/approve`, null, "Aprovado") }, "Aprovar") : null,
       canDiscard(c) ? h("button", { type: "button", class: "perigo",
         onclick: (ev) => discard(c, ev.currentTarget) }, "Descartar") : null));
+}
+
+async function redo(c, input, button) {  // o texto digitado e ainda não salvo entra no vídeo refeito
+  if (!input.classList.contains("sujo")) {
+    return act(button, `/api/videos/${c.id}/style`, { estilo: c.estilo }, "Vai ser refeito");
+  }
+  // nos estados em que o Refazer aparece, salvar o texto já manda refazer: uma chamada só
+  const ok = await act(button, `/api/videos/${c.id}/text`, { manchete: input.value }, "Texto salvo; o vídeo vai ser refeito");
+  if (ok) {
+    input.classList.remove("sujo");
+    input.blur();
+  }
+  return ok;
+}
+
+function turn(c) {  // quando o vídeo da fila sai, na conta do trabalhador da publicação, ou por que ele espera
+  return c.espera ? h("p", { class: "horario espera" }, "Sem horário: ", h("strong", { text: c.espera }))
+    : h("p", { class: "horario" }, "Próximo horário: ", h("strong", { text: fmtSlot(c.proximo_horario) }));
 }
 
 function publishControls(c) {
@@ -608,8 +667,7 @@ function publishControls(c) {
     grid.append(h("label", { class: "destino" }, h("span", { class: "rede", text: NET[p] }), select));
   }
   return h("div", { class: "controles-card" },
-    c.estado === "editado" ? h("p", { class: "horario" }, "Próximo horário: ",
-                               h("strong", { text: fmtSlot(c.proximo_horario) })) : null,
+    c.estado === "editado" ? turn(c) : null,
     grid,
     c.estado === "editado" ? h("button", { type: "button", class: "primario", onclick: (ev) => publishNow(c, ev) },
                                "Publicar agora") : null,
@@ -675,7 +733,7 @@ async function openDetail(id) {
   field(dl, "Estilo", styleOf(v.estilo)?.rotulo || v.estilo);
   field(dl, "Pacote", v.pacote);
   field(dl, "Destinos", v.destinos.map((d) => `${NET[d.plataforma]}: ${d.conta}`).join(", ") || "nenhuma rede");
-  if (v.estado === "editado") field(dl, "Próximo horário", fmtSlot(v.proximo_horario));
+  if (v.estado === "editado") field(dl, "Próximo horário", v.espera ? `sem horário: ${v.espera}` : fmtSlot(v.proximo_horario));
   field(dl, "Erro", v.erro);
   const buttons = h("div", { class: "botoes" });
   const after = async (ok) => { if (ok) $("#detalhe").close(); };
@@ -883,7 +941,9 @@ function renderAccounts() {
         h("td", { "data-rotulo": "Para conectar", class: a.status === "conectada" ? "cmd vazia" : "cmd" },
           a.status === "conectada" ? h("span", { class: "suave", text: "—" })
             : h("div", { class: "comando" }, h("code", { text: a.comando }),
-                h("button", { type: "button", class: "mini", onclick: () => copy(a.comando, "Comando copiado") }, "Copiar")))));
+                h("button", { type: "button", class: "mini", onclick: () => copy(a.comando, "Comando copiado") }, "Copiar"),
+                a.status === "expirada" ? h("button", { type: "button", class: "mini primario",
+                  onclick: (ev) => retryAccount(p, a.conta, ev.currentTarget) }, "Tentar de novo") : null))));
     }
   }
   put($("#contas"), rows.length
@@ -894,6 +954,21 @@ function renderAccounts() {
   $("#contas-nota").textContent = app.state.ensaio
     ? "Modo ensaio: nada é publicado de verdade; os vídeos vão para dados/ensaio. Rode os comandos no Terminal, na pasta do Canal Dark, para conectar cada conta."
     : "Rode os comandos no Terminal, na pasta do Canal Dark. Troque … pelos dados da conta (veja docs/contas.md).";
+}
+
+async function retryAccount(platform, account, button) {  // depois do `canaldark auth`: solta só esta conta
+  button.disabled = true;
+  try {
+    const r = await post(`/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(account)}/retry`);
+    if (r.status === "falta") toast(`${NET[platform]} (${account}): ainda falta conectar; rode o comando`, "erro");
+    else toast(`${NET[platform]} (${account}): a conta volta a ser tentada`);
+    refreshListsSoon();
+    await loadAccounts();
+  } catch (e) {
+    toast(e.message, "erro");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ---- log ------------------------------------------------------------------------------

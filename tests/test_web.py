@@ -155,7 +155,7 @@ async def test_tabs_list_videos_by_state(ctx, client):
 
     assert ids(client, "captacao") == [no_drive, descoberto]
     assert ids(client, "edicao") == [editado, editando, pronto]
-    assert ids(client, "publicacao") == [arquivado, editado]
+    assert ids(client, "publicacao") == [editado, arquivado]  # a fila primeiro, na ordem de publicação (R5.2)
 
     first = card(client, "captacao", descoberto)
     assert {k: first[k] for k in ("canal", "titulo", "autor", "fonte", "autorizada", "tom", "nota", "estado",
@@ -358,6 +358,31 @@ async def test_publication_card_has_next_slot_links_and_caption(ctx, client, mon
     assert pubs["youtube"].get("legenda") is None
 
 
+async def test_queue_cards_have_their_own_slot_in_publish_order(ctx, pipe, client, monkeypatch, cfg_factory):
+    """R5.2: cada vídeo da fila mostra o próprio horário, na ordem em que o trabalhador publica (nota maior antes);
+    com a Publicação do canal pausada, o card diz o motivo em vez de um horário."""
+    monkeypatch.setattr(webapp, "_now", lambda: datetime(2026, 12, 10, 8, 0, tzinfo=SP))
+    ctx.cfgs["teste"] = cfg_factory(horarios=["09:00"], max_por_dia=1)
+    low, high, mid = [await add(ctx.db, State.editado, nota=n) for n in (2.0, 9.0, 5.0)]
+    older, old = [await add(ctx.db, State.arquivado) for _ in range(2)]
+
+    listed = client.get("/api/videos", params={"aba": "publicacao"}).json()
+    assert [(c["id"], c["proximo_horario"]) for c in listed] == [
+        (high, "2026-12-10T09:00:00-03:00"), (mid, "2026-12-11T09:00:00-03:00"), (low, "2026-12-12T09:00:00-03:00"),
+        (old, None), (older, None)]
+    assert [(c["espera"], c["fila"]) for c in listed] == [(None, 0), (None, 1), (None, 2), (None, None), (None, None)]
+    assert client.get(f"/api/videos/{mid}").json()["proximo_horario"] == "2026-12-11T09:00:00-03:00"
+    # a fila vem inteira na primeira página; as páginas seguintes trazem só o resto, pelo id
+    assert ids(client, "publicacao", limit=1) == [high, mid, low, old]
+    assert ids(client, "publicacao", limit=1, before_id=old) == [older]
+
+    pipe.pause("teste", "publicacao")
+    listed = client.get("/api/videos", params={"aba": "publicacao"}).json()
+    assert [(c["id"], c["proximo_horario"], c["espera"]) for c in listed[:3]] == [
+        (high, None, "canal pausado na Publicação"), (mid, None, "canal pausado na Publicação"),
+        (low, None, "canal pausado na Publicação")]
+
+
 async def test_video_detail_has_row_and_publications(ctx, client):
     vid = await add(ctx.db, State.publicado, autor="@a")
     await ctx.db.execute("INSERT INTO publicacoes (video_id, plataforma, conta, url, status, publicado_em)"
@@ -469,6 +494,34 @@ async def test_accounts_status(ctx, client, vault, cfg_factory):
     assert status[("instagram", "teste")] == "expirada"
 
 
+async def test_retry_an_expired_account_keeps_the_other_pauses(ctx, pipe, client, vault):
+    """R5.1: depois do `canaldark auth`, o "Tentar de novo" da conta a solta sozinha. As pausas que o André pôs de
+    propósito (um canal, uma aba) continuam; antes, só o "Retomar tudo" soltava a conta, e levava tudo junto."""
+    ctx.dry_run = False
+    ctx.paused_accounts.update({("instagram", "teste"), ("tiktok", "teste")})
+    ctx.cooldown[("instagram", "teste")] = datetime(2030, 1, 1, tzinfo=SP)
+    pipe.pause("teste", "publicacao")
+    pipe.pause(None, "captacao")
+    save_secret("instagram", "teste", {"token": "novo"})
+
+    r = client.post("/api/accounts/instagram/teste/retry")
+    assert r.status_code == 200 and r.json() == {"ok": True, "status": "conectada"}
+    assert ctx.paused_accounts == {("tiktok", "teste")} and ctx.cooldown == {}
+    assert pipe.paused == {("teste", "publicacao"): None, (None, "captacao"): None}
+    accounts = client.get("/api/accounts").json()
+    assert [a["status"] for a in accounts["instagram"]] == ["conectada"]
+    assert [a["status"] for a in accounts["tiktok"]] == ["expirada"]
+    logs = [e["data"] for e in await ctx.bus.recent_logs(20)]
+    assert ("sistema", "Instagram (teste): a conta volta a ser tentada") in [(d["stage"], d["msg"]) for d in logs]
+
+    # sem token no chaveiro, ela sai da lista de expiradas e mostra o que falta
+    assert client.post("/api/accounts/tiktok/teste/retry").json() == {"ok": True, "status": "falta"}
+    assert ctx.paused_accounts == set()
+    r = client.post("/api/accounts/tiktok/outra/retry")
+    assert r.status_code == 404 and r.json() == {"detail": "conta não encontrada"}
+    assert client.post("/api/accounts/orkut/teste/retry").status_code == 404
+
+
 # ---- captação: fontes, buscar agora -------------------------------------------------
 
 
@@ -494,6 +547,8 @@ async def test_sources_add_toggle_move_delete(ctx, client, tmp_path):
     for bad in ({**new, "url": ""}, {**new, "url": "@SemLink"}, {**new, "tipo": "orkut"}, new):
         r = client.post("/api/sources", json=bad)  # o último repete uma fonte que já existe
         assert r.status_code == 422 and isinstance(r.json()["detail"], str)
+    r = client.post("/api/sources", json={**new, "url": "https://www.youtube.com/@Outro", "tons": "meme"})
+    assert (r.status_code, r.json()) == (422, {"detail": "tons: campo desconhecido"})  # como no YAML (R4.3)
     assert jogos.read_text(encoding="utf-8") == before
 
     r = client.patch("/api/sources", json={"channel": "jogos", "index": 3, "autorizado": True, "tom": "serio"})
@@ -570,6 +625,16 @@ async def test_state_has_pack_progress_and_drive(ctx, pipe, client, cfg_factory,
     assert st["etapas_pausadas"] == {"captacao": [], "edicao": ["teste"], "publicacao": ["teste", "outro"]}
 
 
+async def test_stock_meter_counts_what_the_capture_counts(ctx, client):
+    """O medidor de estoque do painel é o mesmo número que a captação usa para parar: os vídeos da aba Captação e os
+    que falharam no envio ao Drive (o MP4 segue no disco). Os que falharam no download não contam."""
+    await add(ctx.db, State.no_drive)
+    await add(ctx.db, State.erro, fila_erro=State.baixado, erro="rclone copyto falhou")
+    await add(ctx.db, State.erro, fila_erro=State.descoberto, erro="não é Creative Commons")
+
+    assert client.get("/api/state").json()["estoque"]["teste"] == {"atual": 2, "max": 60}
+
+
 async def test_state_drive_usage_is_cached_and_never_blocks(ctx, pipe, monkeypatch):
     ctx.drive.usage = DriveUsage(95, 100)
     with TestClient(create_app(pipe, 8001), base_url=LOCAL) as c:
@@ -610,7 +675,18 @@ async def test_pause_resume_and_expired_accounts(ctx, pipe, client):
     assert client.post("/api/resume", json={"channel": "teste", "stage": "edicao"}).status_code == 200
     assert pipe.paused == {(None, "captacao"): None} and ctx.paused_accounts == {("tiktok", "teste")}
     assert client.post("/api/resume", json={}).status_code == 200
-    assert pipe.paused == {} and ctx.paused_accounts == set()
+    # "Retomar tudo" tira só as pausas: a conta expirada tem o seu "Tentar de novo" (R5.1)
+    assert pipe.paused == {} and ctx.paused_accounts == {("tiktok", "teste")}
+
+
+async def test_a_pause_that_could_not_be_saved_is_warned_in_the_log(ctx, pipe, client, monkeypatch):
+    problem = "não consegui gravar dados/pausas.json (disco cheio): as pausas valem até a plataforma reiniciar"
+    monkeypatch.setattr(pipe, "pause", lambda *a, **k: problem)
+    monkeypatch.setattr(pipe, "resume", lambda *a, **k: problem)
+    assert client.post("/api/pause", json={"stage": "publicacao"}).status_code == 200
+    assert client.post("/api/resume", json={"stage": "publicacao"}).status_code == 200
+    warned = [e["data"] for e in await ctx.bus.recent_logs(20) if e["data"]["msg"] == problem]
+    assert [(d["stage"], d["level"]) for d in warned] == [("sistema", "aviso"), ("sistema", "aviso")]
 
 
 # ---- descarte, mídia, guarda local, WebSocket ----------------------------------------
