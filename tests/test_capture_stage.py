@@ -224,9 +224,10 @@ async def test_cycle_goes_on_when_drive_usage_fails(ctx):
 DiskUsage = namedtuple("DiskUsage", "total used free")
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def disk(monkeypatch):
-    """Disco falso: o teste escolhe quantos GB estão livres (por pasta, se quiser) e vê as pastas consultadas."""
+    """Disco falso em todos os testes daqui, com 100 GB livres: o resultado não depende do disco de quem roda os
+    testes. O teste escolhe quantos GB estão livres (por pasta, se quiser) e vê as pastas consultadas."""
     state = {"free_gb": 100.0, "by_folder": {}, "asked": []}
 
     def disk_usage(path):
