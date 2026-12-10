@@ -1,6 +1,8 @@
 """Etapa de publicação: destinos, legenda, contas conectadas, limites, horário, ensaio e arquivamento no Drive."""
 import asyncio
 import json
+import os
+import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -525,14 +527,93 @@ async def test_publish_now_ignores_the_slot(ctx):
 async def test_dry_run_copies_to_ensaio(ctx):
     assert ctx.dry_run and ctx.get_uploader is None  # sem uploader definido, o ensaio usa o DryRunUploader
     vid = await seed(ctx)
+    final = Path((await get_video(ctx.db, vid)).caminho_final)
     assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
 
-    copies = sorted((ctx.data / "ensaio").glob("*.mp4"))
-    assert sorted(c.name.split("-")[0] for c in copies) == sorted(PLATFORMS)
-    assert all(c.read_bytes() == b"final" for c in copies)
-    assert "Créditos: @autor (https://youtu.be/v0)" in copies[0].with_suffix(".txt").read_text(encoding="utf-8")
-    assert all(status == "publicado" and url.startswith("file://")
-               for _, status, _, url in (await pubs(ctx, vid)).values())
+    # um MP4 por vídeo, não um por rede, e um .txt por rede com o que cada uma receberia
+    folder = ctx.data / "ensaio"
+    media = folder / f"{vid}-final.mp4"
+    notes = [f"{vid}-final-{p}.txt" for p in PLATFORMS]
+    assert sorted(p.name for p in folder.iterdir()) == sorted([media.name, *notes])
+    assert media.samefile(final)  # um link para o final: o ensaio não ocupa o disco de novo
+    assert "Créditos: @autor (https://youtu.be/v0)" in (folder / f"{vid}-final-tiktok.txt").read_text(encoding="utf-8")
+    assert {(status, url) for _, status, _, url in (await pubs(ctx, vid)).values()} == {
+        ("publicado", media.resolve().as_uri())}
+    shutil.rmtree(final.parent)  # o arquivamento apaga o final; a cópia do ensaio continua lá
+    assert media.read_bytes() == b"final"
+
+
+async def test_dry_run_copies_when_it_cannot_link(ctx, monkeypatch):
+    def no_link(src, dst):
+        raise OSError(18, "Invalid cross-device link")
+    monkeypatch.setattr(stage.os, "link", no_link)
+    vid = await seed(ctx)
+    final = Path((await get_video(ctx.db, vid)).caminho_final)
+    assert await publish_video(ctx, await claim_due(ctx, now())) == State.publicado
+    media = ctx.data / "ensaio" / f"{vid}-final.mp4"
+    assert media.read_bytes() == b"final" and not media.samefile(final)
+    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == 1
+
+
+async def test_ensaio_link_survives_a_space_and_a_percent_in_the_path(tmp_path):
+    # o projeto do André fica em ".../Trabalho/Canal Dark": o link precisa sair codificado, e o painel, lê-lo
+    base = tmp_path / "Canal Dark 100%"
+    video = base / "dados" / "editados" / "7" / "final.mp4"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"final")
+
+    async def progress(pct):
+        pass
+
+    res = await stage.DryRunUploader("youtube", base / "dados" / "ensaio").upload(video, "T", "L", [], progress)
+    assert res.url == (base / "dados" / "ensaio" / "7-final.mp4").resolve().as_uri()
+    assert "/Canal%20Dark%20100%25/dados/ensaio/7-final.mp4" in res.url
+
+
+def test_prune_ensaio_deletes_only_what_is_older_than_7_days(tmp_path):
+    folder = tmp_path / "ensaio"
+    folder.mkdir()
+    week_ago = time.time() - 7 * 86400
+    for name, mtime in (("1-final.mp4", week_ago - 60), ("1-final-youtube.txt", week_ago - 60),
+                        ("2-final.mp4", week_ago + 3600)):
+        (folder / name).write_bytes(b"x")
+        os.utime(folder / name, (mtime, mtime))
+    assert stage.prune_ensaio(folder) == 2
+    assert [p.name for p in folder.iterdir()] == ["2-final.mp4"]
+    assert stage.prune_ensaio(tmp_path / "nunca-existiu") == 0
+
+
+async def test_worker_prunes_ensaio_when_it_starts_and_then_once_a_day(ctx, monkeypatch):
+    monkeypatch.setattr(stage, "IDLE_SLEEP", 0.01)
+    monkeypatch.setattr(stage, "PRUNE_EVERY", 0.5)  # um dia, encurtado
+    folder = ctx.data / "ensaio"
+    folder.mkdir(parents=True)
+    week_ago = time.time() - 7 * 86400
+
+    def aged(name: str) -> Path:
+        f = folder / name
+        f.write_bytes(b"x")
+        os.utime(f, (week_ago - 60, week_ago - 60))
+        return f
+
+    async def gone(f: Path) -> None:
+        deadline = time.monotonic() + 3
+        while f.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert not f.exists()
+
+    first = aged("1-final.mp4")
+    task = asyncio.create_task(stage.publish_worker(ctx))
+    try:
+        await gone(first)  # ao começar
+        second = aged("2-final.mp4")
+        await asyncio.sleep(0.2)
+        assert second.exists()  # uma limpeza por dia, não a cada volta
+        await gone(second)
+    finally:
+        ctx.stop.set()
+        await asyncio.wait_for(task, 5)
+    assert "dados/ensaio: 1 arquivo(s) com mais de 7 dias apagado(s)" in await log_messages(ctx)
 
 
 async def test_real_uploaders_pick_platform_classes_and_tiktok_mode(ctx, cfg_factory):

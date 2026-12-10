@@ -378,7 +378,8 @@ async def test_publish_now_in_ensaio_and_blocked(ctx, client, monkeypatch):
     r = client.post(f"/api/videos/{vid}/publish-now")
     assert r.status_code == 200 and r.json()["estado"] == "publicado"
     assert (await get_video(ctx.db, vid)).estado == State.publicado
-    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == len(PLATFORMS)
+    assert len(list((ctx.data / "ensaio").glob("*.mp4"))) == 1  # um MP4 por vídeo, com um .txt por rede
+    assert len(list((ctx.data / "ensaio").glob("*.txt"))) == len(PLATFORMS)
 
     early = await add(ctx.db, State.pronto)
     r = client.post(f"/api/videos/{early}/publish-now")

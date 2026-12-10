@@ -1,6 +1,8 @@
 """Publish stage: post each edited video to its destinations at the channel's slots, then archive it in the Drive."""
 import asyncio
+import os
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +38,8 @@ RESOLVED = (*POSTED, "pulado")
 FAILED = "falhou"  # the network took the video, then reported a failure: not resolved, so the retry sends it again
 REEL_SECONDS = (3.0, 90.0)  # Facebook refuses Reels outside this, but only after the whole upload
 REEL_LENGTH = "o Facebook só aceita Reels de 3 a 90 s"
+ENSAIO_DAYS = 7  # dados/ensaio keeps what the dry run sent this long
+PRUNE_EVERY = 24 * 3600  # the publish worker prunes dados/ensaio when it starts and then once a day
 NAMES = {"youtube": "YouTube", "instagram": "Instagram", "facebook": "Facebook", "tiktok": "TikTok"}
 _DESTINATIONS = TypeAdapter(list[Destination])
 
@@ -53,7 +57,8 @@ class PublishFailed(Exception):
 
 
 class DryRunUploader:
-    """`--ensaio`: copies the MP4 (and a .txt with the caption) to dados/ensaio instead of publishing."""
+    """`--ensaio`: instead of publishing, puts the MP4 in dados/ensaio (one per video, whatever the networks) with a
+    .txt per network holding what it would get: title, caption and hashtags."""
 
     def __init__(self, platform: str, out_dir: Path):
         self.platform, self.out_dir = platform, out_dir
@@ -61,14 +66,55 @@ class DryRunUploader:
     async def upload(self, video, title, description, tags, on_progress, synthetic=False, *,
                      on_sent=None) -> PublishResult:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        dest = self.out_dir / f"{self.platform}-{video.parent.name}-{video.name}"
-        await asyncio.to_thread(shutil.copyfile, video, dest)
-        dest.with_suffix(".txt").write_text(f"{title}\n\n{description}\n\n{' '.join(tags)}", encoding="utf-8")
+        media = self.out_dir / _ensaio_name(video)
+        await asyncio.to_thread(_keep, video, media)
+        media.with_name(f"{media.stem}-{self.platform}.txt").write_text(
+            f"{title}\n\n{description}\n\n{' '.join(tags)}", encoding="utf-8")
         await on_progress(100)
-        result = PublishResult(id_externo="ensaio", url=f"file://{dest.resolve()}")
+        result = PublishResult(id_externo="ensaio", url=media.resolve().as_uri())  # encoded: paths with spaces or %
         if on_sent is not None:
             await on_sent(result)
         return result
+
+
+def _ensaio_name(video: Path) -> str:
+    """<id>.mp4 for a final already named after its video, else <id>-<name> (finals live in editados/<id>/)."""
+    return video.name if video.stem == video.parent.name else f"{video.parent.name}-{video.name}"
+
+
+def _keep(video: Path, media: Path) -> None:
+    """The video's one file in dados/ensaio: a hard link to the final, which takes no disk while the final exists and
+    stays readable after the archive deletes it, or a copy where the two folders cannot share a file."""
+    try:
+        if media.samefile(video):  # another network of the same video
+            os.utime(media)
+            return
+    except OSError:
+        pass  # not there yet
+    media.unlink(missing_ok=True)  # a leftover of an older database with the same id
+    try:
+        os.link(video, media)
+    except OSError:
+        shutil.copyfile(video, media)
+    os.utime(media)  # ENSAIO_DAYS count from the dry run, not from the edit (the final shares this date)
+
+
+def prune_ensaio(folder: Path, now: float | None = None) -> int:
+    """Deletes the files of dados/ensaio older than ENSAIO_DAYS; returns how many went."""
+    limit = (time.time() if now is None else now) - ENSAIO_DAYS * 86400
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
+        return 0
+    gone = 0
+    for entry in entries:
+        try:
+            if entry.is_file() and entry.stat().st_mtime < limit:
+                entry.unlink()
+                gone += 1
+        except OSError:
+            pass  # gone meanwhile or locked: the next prune tries again
+    return gone
 
 
 def _tiktok_mode(ctx: Ctx, account: str) -> str:
@@ -657,9 +703,24 @@ async def _warn_unconnected(ctx: Ctx, warned: set[str]) -> None:
                                             f"pausa {how}", "aviso")
 
 
+async def _prune_ensaio(ctx: Ctx) -> None:
+    """Frees dados/ensaio of what a dry run left there more than ENSAIO_DAYS ago; never raises."""
+    try:
+        gone = await asyncio.to_thread(prune_ensaio, ctx.data / "ensaio")
+        if gone:
+            await ctx.bus.log("publicacao", f"dados/ensaio: {gone} arquivo(s) com mais de {ENSAIO_DAYS} dias "
+                                            "apagado(s)")
+    except Exception as e:  # a folder it cannot read: only the disk stays full
+        await _log_safely(ctx, f"não consegui limpar dados/ensaio: {e}")
+
+
 async def publish_worker(ctx: Ctx) -> None:
     warned: set[str] = set()
+    pruned: float | None = None  # when dados/ensaio was last pruned (monotonic clock)
     while not ctx.stop.is_set():
+        if pruned is None or time.monotonic() - pruned >= PRUNE_EVERY:
+            pruned = time.monotonic()
+            await _prune_ensaio(ctx)
         row = None
         try:
             await _warn_unconnected(ctx, warned)

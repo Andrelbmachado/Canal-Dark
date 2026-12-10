@@ -299,7 +299,7 @@ async function loadList(tab, { more = false } = {}) {
     for (const c of items) {
       let el = L.cards.get(c.id);
       if (!el) { el = createCard(tab); L.cards.set(c.id, el); }
-      updateCard(el, c);
+      showCard(el, c);
     }
     place(tab);
     L.stale = false;
@@ -338,7 +338,17 @@ function refreshStateSoon() {
 }
 
 function repaintCards() {
-  for (const L of Object.values(lists)) for (const el of L.cards.values()) if (el._c) updateCard(el, el._c);
+  for (const L of Object.values(lists)) for (const el of L.cards.values()) if (el._c) showCard(el, el._c);
+}
+
+function showCard(el, c) {  // cada card no seu try: um vídeo com um dado estranho não apaga a lista inteira
+  try {
+    updateCard(el, c);
+  } catch (e) {
+    console.error(e);
+    el._key = null;  // a próxima atualização tenta de novo
+    put(el._refs.info, h("p", { class: "erro-msg", text: `não deu para mostrar este vídeo: ${e.message}` }));
+  }
 }
 
 function setProgress(id, pct) {
@@ -628,9 +638,14 @@ function pubLink(p) {
   if (!p.url) return p.status === "rascunho" ? h("span", { class: "suave", text: "na caixa de entrada do app" }) : null;
   if (/^https?:\/\//.test(p.url)) return h("a", { href: p.url, target: "_blank", rel: "noopener" }, "abrir");
   if (p.url.startsWith("file://")) {
-    return h("span", { class: "suave", title: decodeURI(p.url.slice(7)), text: "cópia do ensaio" });
+    return h("span", { class: "suave", title: filePath(p.url), text: "cópia do ensaio" });
   }
   return null;
+}
+
+function filePath(url) {  // file:///… vem codificado (Canal%20Dark); os gravados antes vinham crus, com % ou espaço
+  const raw = url.slice(7);
+  try { return decodeURIComponent(raw); } catch { return raw; }
 }
 
 // ---- detalhe --------------------------------------------------------------------------

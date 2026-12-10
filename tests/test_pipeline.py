@@ -222,7 +222,8 @@ async def test_full_cycle_in_ensaio(tmp_path, monkeypatch, fast, clip):
 
     finals = list((drive / "3-publicados").rglob("*.mp4"))
     assert len(finals) == 2
-    assert len(list((root / "dados/ensaio").glob("*.mp4"))) >= 2 and not any((root / "dados/pacote").rglob("*.mp4"))
+    assert len(list((root / "dados/ensaio").glob("*.mp4"))) == 2 and not any((root / "dados/pacote").rglob("*.mp4"))
+    assert len(list((root / "dados/ensaio").glob("*.txt"))) == 2 * 3  # um .txt por rede que recebeu o vídeo
     # o pacote levou as 2 maiores notas; o terceiro continua no Drive, fora de pacote
     assert rows["v1"].pacote == rows["v2"].pacote == 1 and rows["v3"].pacote is None
     assert rows["v3"].estado == State.no_drive and (drive / "1-captados" / f"{rows['v3'].id}.mp4").is_file()
